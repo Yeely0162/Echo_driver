@@ -14,12 +14,12 @@
 			status = "okay";
 
 			touchscreen: touchscreen@14 {
-				compatible = "goodix,gt9271";
+				compatible = "lge_sub,sw42000_sub";
 				reg = <0x28>;
 				status = "okay";
 				reset-gpios = <&pio 10 22 1>;  // GPIO 25, active low
 				irq-gpios = <&pio 10 23 0>;    // GPIO 5, active high
-
+				
 				// 启用中断配置
 				interrupt-parent = <&pio>;
 				interrupts = <10 23 2>;  // GPIO PK 23 IRQ_TYPE_EDGE_FALLING
@@ -32,7 +32,7 @@
 				touchscreen-fuzz-x = <0>;
 				touchscreen-fuzz-y = <0>;
 				touchscreen-fuzz-pressure = <0>;
-
+				
 				// Driver specific properties
 				max_x = <1080>;
 				max_y = <1240>;
@@ -49,6 +49,10 @@
 				// Feature flags
 				wakeup-source;
 				linux,input-no-autorepeat;
+
+				/delete-property/ touchscreen-inverted-x;
+    			/delete-property/ touchscreen-swapped-x-y;
+				
 			};
 		};
 	};

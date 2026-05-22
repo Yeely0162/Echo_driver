@@ -1,0 +1,106 @@
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "allwinner,t736", "arm,sun60iw2p1";
+
+	/*
+	 * OrangePi A733/T736 BSP route:
+	 *
+	 *   dlcd1 -> dsi1 -> allwinner,virtual-panel -> allwinner,panel-dsi
+	 *
+	 * Do not replace &panel with visionox,rm692c9 here.  On this BSP,
+	 * &panel is the Allwinner virtual bridge used to reach /dsi_panel@1.
+	 */
+	fragment@0 {
+		target = <&dsi1combophy>;
+		__overlay__ {
+			status = "okay";
+		};
+	};
+
+	fragment@1 {
+		target = <&dsi1>;
+		__overlay__ {
+			status = "okay";
+		};
+	};
+
+	fragment@2 {
+		target = <&dlcd1>;
+		__overlay__ {
+			status = "okay";
+		};
+	};
+	fragment@3 {
+		target = <&panel>;
+		__overlay__ {
+			compatible = "allwinner,virtual-panel";
+			status = "okay";
+		};
+	};
+	fragment@4 {
+		target = <&dsi_panel>;
+		__overlay__ {
+			compatible = "allwinner,panel-dsi";
+			status = "okay";
+
+			power-delay-ms = <10>;
+			power0-supply = <&reg_dc1sw1>;
+			power1-supply = <&reg_bldo2>;
+			enable0-gpios = <&pio 9 22 0>;
+			reset-gpios = <&pio 9 23 0>;
+			backlight = <&backlight0>;
+
+			dsi,flags = <0x1>;
+			dsi,lanes = <4>;
+			dsi,format = <0>;
+
+			width-mm = <65>;
+			height-mm = <75>;
+
+			panel-init-sequence = [
+				39 10 02 FE 00
+				39 10 02 C2 08
+				39 10 02 35 00
+				39 10 03 51 07 FF
+				39 78 02 11 00
+				39 50 02 29 00
+			];
+
+			panel-exit-sequence = [
+				39 10 02 28 00
+				39 78 02 10 00
+			];
+
+			display-timings {
+				native-mode = <&rm692c9_timing0>;
+
+				rm692c9_timing0: timing0 {
+					clock-frequency = <83333000>;
+					hactive = <1080>;
+					hfront-porch = <28>;
+					hsync-len = <4>;
+					hback-porch = <36>;
+					vactive = <1240>;
+					vfront-porch = <16>;
+					vsync-len = <4>;
+					vback-porch = <8>;
+				};
+			};
+		};
+	};
+	fragment@5 {
+		target = <&backlight0>;
+		__overlay__ {
+			status = "okay";
+		};
+	};
+
+	fragment@6 {
+		target = <&pwm1_9>;
+		__overlay__ {
+			status = "okay";
+		};
+	};
+};
