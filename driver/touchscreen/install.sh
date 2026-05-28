@@ -11,14 +11,14 @@ echo "开始安装 ${MODULE_DRIVER_NAME} 驱动喵"
 # fi
 
 # 复制设备树 overlay
-echo "复制设备树 overlay 到 /boot/firmware/overlays/ ..."
-sudo cp $MODULE_DRIVER_NAME.dtbo /boot/firmware/overlays/
+echo "复制设备树 overlay 到 /boot/dtb/allwinner/overlay/ ..."
+sudo cp $MODULE_DRIVER_NAME.dtbo /boot/dtb/allwinner/overlay/
 
-# 配置 /boot/firmware/config.txt
-echo "配置 /boot/firmware/config.txt ..."
-if ! grep -q "dtoverlay=$MODULE_DRIVER_NAME" /boot/firmware/config.txt; then
-    echo "dtoverlay=$MODULE_DRIVER_NAME" | sudo tee -a /boot/firmware/config.txt
-    echo "已添加 overlay 配置到 /boot/firmware/config.txt 喵"
+# 配置 /boot/orangepiEnv.txt
+echo "配置 /boot/dtb/allwinner/overlay/ ..."
+if ! grep -q "dtoverlay=$MODULE_DRIVER_NAME" /boot/orangepiEnv.txt; then
+    echo "dtoverlay=$MODULE_DRIVER_NAME" | sudo tee -a /boot/orangepiEnv.txt
+    echo "已添加 overlay 配置到 /boot/orangepiEnv.txt 喵"
 else
     echo "overlay 配置已经存在喵"
 fi
