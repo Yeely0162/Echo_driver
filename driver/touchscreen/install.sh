@@ -2,7 +2,7 @@
 
 MODULE_DRIVER_NAME="touch-lge-sw42000"
 
-echo "开始安装 ${MODULE_DRIVER_NAME} 驱动喵"
+echo "开始安装 ${MODULE_DRIVER_NAME} 驱动"
 
 # # 检查是否在正确的目录
 # if [ ! -f "$MODULE_DRIVER_NAME.ko" ]; then
