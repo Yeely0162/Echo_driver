@@ -48,8 +48,9 @@
 			power-delay-ms = <10>;
 			power0-supply = <&reg_dc1sw1>;
 			power1-supply = <&reg_bldo2>;
-			enable0-gpios = <&pio 9 22 0>;
-			reset-gpios = <&pio 9 23 0>;
+			enable0-gpios = <&pio 9 22 0>;// PJ 22 Enable GPIO_ACTIVE_HIGH
+			reset-gpios = <&pio 9 23 0>;// PJ 23 Reset GPIO_ACTIVE_HIGH
+			te-gpios = <&pio 9 27 0>;// PJ 27 TE GPIO_ACTIVE_HIGH
 			backlight = <&backlight0>;
 
 			dsi,flags = <0x1>;
@@ -77,7 +78,7 @@
 				native-mode = <&rm692c9_timing0>;
 
 				rm692c9_timing0: timing0 {
-					clock-frequency = <83333000>;
+					clock-frequency = <87400000>;
 					hactive = <1080>;
 					hfront-porch = <28>;
 					hsync-len = <4>;
