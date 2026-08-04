@@ -2,11 +2,11 @@
 
 MODULE_DRIVER_NAME="sun60i-a733-lg-wing"
 
-echo "开始安装 ${MODULE_DRIVER_NAME} 驱动喵"
+echo "开始安装 ${MODULE_DRIVER_NAME} 驱动"
 
 # 检查是否在正确的目录
 if [ ! -f "$MODULE_DRIVER_NAME.ko" ]; then
-    echo "哎呀，找不到 $MODULE_DRIVER_NAME.ko 文件喵，请确保在正确的目录中运行此脚本喵"
+    echo "哎呀，找不到 $MODULE_DRIVER_NAME.ko 文件，请确保在正确的目录中运行此脚本"
     exit 1
 fi
 
@@ -22,9 +22,9 @@ sudo cp $MODULE_DRIVER_NAME.dtbo /boot/dtb/allwinner/overlay/
 echo "配置 /boot/orangepiEnv.txt ..."
 if ! grep -q "overlays=$MODULE_DRIVER_NAME" /boot/orangepiEnv.txt; then
     echo "dtoverlay=$MODULE_DRIVER_NAME" | sudo tee -a /boot/orangepiEnv.txt
-    echo "已添加 overlays 配置到 /boot/orangepiEnv.txt 喵"
+    echo "已添加 overlays 配置到 /boot/orangepiEnv.txt "
 else
-    echo "overlay 配置已经存在喵"
+    echo "overlay 配置已经存在"
 fi
 
-echo "安装完成了喵，请重启系统以应用更改喵~" 
+echo "安装完成了，请重启系统以应用更改" 
