@@ -1,0 +1,96 @@
+/dts-v1/;
+/plugin/;
+
+/* GPIO_ACTIVE_* 标志（PB bank 无宏，用数字：PA=0, PB=1, PC=2 ...） */
+#include <dt-bindings/gpio/gpio.h>
+
+/*
+ * ES8311 音频 overlay — Orange Pi Zero 3W (Allwinner A733 / sun60iw2)
+ * 系统：orange-pi-6.6-sun60iw2 (sun6.6-98)
+ *
+ * 硬件连接（来自原理图，已验证与官方 i2s0 pinctrl 一致）：
+ *   - I2C  (CCLK/CDATA)   -> twi0  (PB2/PB3)          ES8311 地址 0x18
+ *   - I2S  -> i2s0
+ *       SCLK  <- PB5 (i2s0_bclk)
+ *       LRCK  <- PB6 (i2s0_lrck)
+ *       DSDIN (芯片输入)  <- PB7 (i2s0_dout0)  PCM_I2S0_DOUT
+ *       ASDOUT(芯片输出)  -> PB8 (i2s0_din0)   PCM_I2S0_DIN
+ *       MCLK  <- PB4 (i2s0_mclk)
+ *   - 功放 NS4150B EN     -> PB0 (pa-gpios，驱动自动控制)
+ *   - 麦克风 ZTS6216      -> MIC1P（单端接法）
+ *   - 输出 OUTP/OUTN      -> NS4150B 差分输入
+ *
+ * 设计说明：
+ *   - 官方 i2s0_mach 节点在板级 dts 中带 ac101 的 routing/jack/pin-switches
+ *     残留属性，且 libfdt 的 overlay 机制不支持删除属性，故：
+ *       1) 禁用官方 i2s0_mach（status="disabled"）
+ *       2) 新建独立的 es8311_mach soundcard 节点（compatible
+ *          "allwinner,sunxi-snd-mach"），干净定义，绑定 i2s0_plat + es8311
+ *   - MCLK 固定 256Fs（11.2896M/12.288M），匹配 ES8311 时钟系数表。
+ *   - 禁用官方 ac101（s_twi2 上），避免冲突。
+ */
+
+/ {
+	fragment@0 {
+		target = <&twi0>;
+		__overlay__ {
+			status = "okay";
+			es8311: es8311@18 {
+				#sound-dai-cells = <0>;
+				compatible = "everest,es8311";
+				reg = <0x18>;	/* CE=GND -> 0x18；CE=VDD -> 0x19 */
+				pa-gpios = <&pio 1 0 GPIO_ACTIVE_HIGH>;	/* PB0 = NS4150B EN */
+			};
+		};
+	};
+
+	fragment@1 {
+		target = <&i2s0_plat>;
+		__overlay__ {
+			status = "okay";	/* 官方 disabled，启用（pinctrl 已含 PB4-8） */
+		};
+	};
+
+	/* 禁用官方 i2s0_mach（含 ac101 残留属性），改用下面的独立声卡节点 */
+	fragment@2 {
+		target = <&i2s0_mach>;
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	fragment@3 {
+		target = <&ac101>;
+		__overlay__ {
+			status = "disabled";	/* 官方 ac101 在 s_twi2，禁用防冲突 */
+		};
+	};
+
+	/* 新建独立 soundcard 节点（挂在 soc 下，compatible 匹配全志 mach 驱动） */
+	fragment@4 {
+		target-path = "/soc@3000000";
+		__overlay__ {
+			es8311_mach {
+				compatible = "allwinner,sunxi-snd-mach";
+				soundcard-mach,name = "es8311-soundcard";
+				soundcard-mach,format = "i2s";
+				soundcard-mach,frame-master = <&es8311_cpu>;
+				soundcard-mach,bitclock-master = <&es8311_cpu>;
+				/* soundcard-mach,bitclock-inversion; */
+				soundcard-mach,slot-num = <2>;
+				soundcard-mach,slot-width = <32>;
+				status = "okay";
+
+				es8311_cpu: soundcard-mach,cpu {
+					sound-dai = <&i2s0_plat>;
+					soundcard-mach,pll-fs = <1>;
+					soundcard-mach,mclk-fs = <1>;	/* 256Fs：11.2896M/12.288M */
+					soundcard-mach,mclk-fp = <11289600 12288000>;
+				};
+				es8311_codec: soundcard-mach,codec {
+					sound-dai = <&es8311>;
+				};
+			};
+		};
+	};
+};

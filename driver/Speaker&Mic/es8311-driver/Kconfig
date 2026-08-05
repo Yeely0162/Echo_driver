@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# 如希望把 ES8311 驱动编进全志内核源码树（可选方案），
+# 把本驱动放入 bsp/drivers/sound/codecs/ 并参考下面修改：
+#
+# bsp/drivers/sound/codecs/Kconfig 追加：
+#
+#   config SND_SOC_ES8311
+#           tristate "Everest Semi ES8311 CODEC"
+#           depends on I2C
+#           help
+#             Enable support for the Everest Semi ES8311 Low Power
+#             Mono Audio CODEC (I2S + I2C).
+#             Select this if your sound card has ES8311.
+#
+# bsp/drivers/sound/codecs/Makefile 追加：
+#
+#   snd-soc-es8311-objs := es8311.o
+#   obj-$(CONFIG_SND_SOC_ES8311) += snd-soc-es8311.o
