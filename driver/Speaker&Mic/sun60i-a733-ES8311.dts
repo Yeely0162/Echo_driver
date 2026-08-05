@@ -1,0 +1,99 @@
+/dts-v1/;
+/plugin/;
+
+/ {
+    compatible = "allwinner,sun60iw2p1";
+
+    fragment@0 {
+        target = <&i2s0_plat>;
+
+        __overlay__ {
+
+            tx-pin = <0>;
+            rx-pin = <0>;
+
+            pinctrl-used;
+            pinctrl-names = "default","sleep";
+
+            pinctrl-0 = <
+                &i2s0_pins_a
+                &i2s0_pins_b
+                &i2s0_pins_c
+                &i2s0_pins_d
+                &i2s0_pins_e
+            >;
+
+            pinctrl-1 = <
+                &i2s0_pins_f
+            >;
+
+            tx-hub-en;
+            rx-sync-en;
+
+            status = "okay";
+        };
+    };
+
+
+    fragment@1 {
+
+        target = <&i2s0_mach>;
+
+        __overlay__ {
+
+            soundcard-mach,name = "allwinner-es8311";
+
+            soundcard-mach,format = "i2s";
+
+            soundcard-mach,frame-master = <&i2s0_cpu>;
+            soundcard-mach,bitclock-master = <&i2s0_cpu>;
+
+            soundcard-mach,slot-num = <2>;
+            soundcard-mach,slot-width = <16>;
+
+            status = "okay";
+
+
+            i2s0_codec: soundcard-mach,codec {
+
+                sound-dai = <&es8311>;
+
+            };
+        };
+    };
+
+
+    fragment@2 {
+
+        target = <&ac101>;
+
+        __overlay__ {
+
+            status = "disabled";
+
+        };
+    };
+
+
+    fragment@3 {
+
+        target = <&i2c1>;
+
+        __overlay__ {
+
+            es8311: codec@18 {
+
+                compatible = "everest,es8311";
+
+                reg = <0x18>;
+
+                #sound-dai-cells = <0>;
+
+                status = "okay";
+
+            };
+
+        };
+    };
+
+};
