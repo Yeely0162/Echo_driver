@@ -1,4 +1,4 @@
-MODULE_DRIVER_NAME = panel-visionox-rm692c9
+MODULE_DRIVER_NAME = sun60i-a733-lg-wing
 
 obj-m := $(MODULE_DRIVER_NAME).o
 

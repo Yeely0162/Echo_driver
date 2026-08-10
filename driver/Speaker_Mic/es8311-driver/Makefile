@@ -16,15 +16,15 @@ PWD := $(shell pwd)
 ccflags-y += -I$(src)
 
 all:
-	$(MAKE) -C $(KERNELDIR) M=$(PWD) modules
+	$(MAKE) -C "$(KERNELDIR)" M="$(PWD)" modules
 
 # 兼容 `make modules` 的调用方式
 modules: all
 
 modules_install:
-	$(MAKE) -C $(KERNELDIR) M=$(PWD) modules_install
+	$(MAKE) -C "$(KERNELDIR)" M="$(PWD)" modules_install
 
 clean:
-	$(MAKE) -C $(KERNELDIR) M=$(PWD) clean
+	$(MAKE) -C "$(KERNELDIR)" M="$(PWD)" clean
 
 .PHONY: all modules modules_install clean
