@@ -1,6 +1,6 @@
 #!/bin/bash
 
-MODULE_DRIVER_NAME="touch-lge-sw42000"
+MODULE_DRIVER_NAME="sun60i-a733-lg-touch"
 
 echo "开始安装 ${MODULE_DRIVER_NAME} 驱动"
 
