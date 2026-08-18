@@ -23,6 +23,7 @@
 		target = <&dsi1>;
 		__overlay__ {
 			status = "okay";
+			te-gpios = <&pio 4 13 0>; // PE13 TE GPIO_ACTIVE_HIGH
 		};
 	};
 
@@ -50,8 +51,10 @@
 			power1-supply = <&reg_bldo2>;
 			enable0-gpios = <&pio 9 22 0>;// PJ 22 Enable GPIO_ACTIVE_HIGH
 			reset-gpios = <&pio 9 23 0>;// PJ 23 Reset GPIO_ACTIVE_HIGH
-			te-gpios = <&pio 9 27 0>;// PJ 27 TE GPIO_ACTIVE_HIGH
 			backlight = <&backlight0>;
+
+			reset-num = <1>;
+			reset-delay-ms = <20>;
 
 			dsi,flags = <0x1>;
 			dsi,lanes = <4>;
