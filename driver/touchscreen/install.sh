@@ -21,11 +21,19 @@ sudo cp  $MODULE_DRIVER_PREFIX$MODULE_DRIVER_NAME.dtbo /boot/dtb/allwinner/overl
 
 # 配置 /boot/orangepiEnv.txt
 echo "配置 /boot/dtb/allwinner/overlay/ ..."
-if ! grep -q "overlays=$MODULE_DRIVER_NAME" /boot/orangepiEnv.txt; then
-    echo "overlays=$MODULE_DRIVER_NAME" | sudo tee -a /boot/orangepiEnv.txt
-    echo "已添加 overlay 配置到 /boot/orangepiEnv.txt "
+
+if grep -q '^overlays=' /boot/orangepiEnv.txt; then
+
+    if ! grep -q "$MODULE_DRIVER_NAME" /boot/orangepiEnv.txt; then
+        sudo sed -i "s/^overlays=\(.*\)$/overlays=\1 $MODULE_DRIVER_NAME/" /boot/orangepiEnv.txt
+        echo "已添加 $MODULE_DRIVER_NAME 到 /boot/orangepiEnv.txt"
+    else
+        echo "$MODULE_DRIVER_NAME overlay 配置已经存在"
+    fi
+
 else
-    echo "overlay 配置已经存在"
+    echo "overlays= $MODULE_DRIVER_NAME" | sudo tee -a /boot/orangepiEnv.txt
+    echo "已创建 overlays 配置"
 fi
 
 echo "安装完成了，请重启系统以应用更改" 
