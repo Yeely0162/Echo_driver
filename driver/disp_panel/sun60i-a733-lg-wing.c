@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
-// https://oshwhub.com/ccrs/g1392fh101gg-003-qu-dong-ban
-// https://github.com/Cjiio/Linux-Kit-Core/blob/develop/u-boot-2021.10/include/cvitek/cvi_panels/dsi_visionox_rm692c9.h#L43
-// https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/gpu/drm/panel/panel-waveshare-dsi-v2.c
-// https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/panel/panel-visionox-rm69299.c
+// Modified for Orange Pi Zero 3W (Allwinner A733)
+// Original: https://github.com/Forairaaaaa/rebecca_drivers/tree/main/drivers/disp_panel
+// Screen: Visionox RM692C9 (LG Wing 3.92" 1080x1240 G-OLED MIPI DSI)
 
 #include <linux/backlight.h>
 #include <linux/delay.h>
@@ -37,42 +36,72 @@ static void visionox_rm692c9_panel_reset(struct visionox_rm692c9_panel *ctx)
 	msleep(120);
 }
 
-static void visionox_rm692c9_panel_on(struct mipi_dsi_multi_context *dsi_ctx)
+static int visionox_rm692c9_panel_on(struct mipi_dsi_device *dsi)
 {
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xFE, 0x00);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xC2, 0x08);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x35, 0x00);
+	int ret;
+	u8 payload[3];
 
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x51, 0x07, 0xFF);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x11);
+	/* 0xFE 0x00 */
+	payload[0] = 0x00;
+	ret = mipi_dsi_dcs_write(dsi, 0xFE, payload, 1);
+	if (ret < 0)
+		return ret;
+
+	/* 0xC2 0x08 */
+	payload[0] = 0x08;
+	ret = mipi_dsi_dcs_write(dsi, 0xC2, payload, 1);
+	if (ret < 0)
+		return ret;
+
+	/* 0x35 0x00 */
+	payload[0] = 0x00;
+	ret = mipi_dsi_dcs_write(dsi, 0x35, payload, 1);
+	if (ret < 0)
+		return ret;
+
+	/* 0x51 0x07 0xFF */
+	payload[0] = 0x07;
+	payload[1] = 0xFF;
+	ret = mipi_dsi_dcs_write(dsi, 0x51, payload, 2);
+	if (ret < 0)
+		return ret;
+
+	/* 0x11 - Sleep Out */
+	ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_EXIT_SLEEP_MODE, NULL, 0);
+	if (ret < 0)
+		return ret;
+
 	msleep(120);
 
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x29);
+	/* 0x29 - Display On */
+	ret = mipi_dsi_dcs_write(dsi, MIPI_DCS_SET_DISPLAY_ON, NULL, 0);
+	if (ret < 0)
+		return ret;
+
 	msleep(80);
+
+	return 0;
 }
 
 static void visionox_rm692c9_panel_off(struct visionox_rm692c9_panel *ctx)
 {
-	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-
-	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
-
+	mipi_dsi_dcs_set_display_off(ctx->dsi);
 	msleep(120);
-
-	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
-
+	mipi_dsi_dcs_enter_sleep_mode(ctx->dsi);
 	msleep(120);
-
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 }
 
 static int visionox_rm692c9_panel_prepare(struct drm_panel *panel)
 {
 	struct visionox_rm692c9_panel *ctx = to_visionox_rm692c9_panel(panel);
-	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	int ret;
 
 	visionox_rm692c9_panel_reset(ctx);
-	visionox_rm692c9_panel_on(&dsi_ctx);
+
+	ret = visionox_rm692c9_panel_on(ctx->dsi);
+	if (ret)
+		return ret;
 
 	return 0;
 }
@@ -89,14 +118,14 @@ static int visionox_rm692c9_panel_unprepare(struct drm_panel *panel)
 static const struct drm_display_mode panel_mode = {
 	.clock = 83333,
 	.hdisplay = 1080,
-	.hsync_start = 1080 + 28, // HFP
-	.hsync_end = 1080 + 28 + 4, // HSW
-	.htotal = 1080 + 28 + 4 + 36, // HFP + HSW + HBP
+	.hsync_start = 1080 + 28,
+	.hsync_end = 1080 + 28 + 4,
+	.htotal = 1080 + 28 + 4 + 36,
 
 	.vdisplay = 1240,
-	.vsync_start = 1240 + 16, // VFP
-	.vsync_end = 1240 + 16 + 4, // VSW
-	.vtotal = 1240 + 16 + 4 + 8, // VFP + VSW + VBP
+	.vsync_start = 1240 + 16,
+	.vsync_end = 1240 + 16 + 4,
+	.vtotal = 1240 + 16 + 4 + 8,
 
 	.width_mm = 65,
 	.height_mm = 75,
@@ -251,7 +280,7 @@ static struct mipi_dsi_driver visionox_rm692c9_panel_driver = {
 };
 module_mipi_dsi_driver(visionox_rm692c9_panel_driver);
 
-MODULE_AUTHOR("Forairaaaaa");
+MODULE_AUTHOR("Yeely");
 MODULE_DESCRIPTION(
 	"Visionox RM692C9 DSI Panel Driver (LG Wing 3.92 1080x1240 G-OLED)");
 MODULE_LICENSE("GPL");

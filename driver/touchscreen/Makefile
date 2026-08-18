@@ -3,7 +3,7 @@
 # Makefile for LG SW42000 Touchscreen driver
 #
 
-# Get kernel version and build directory
+# Get kernel version and build directory 
 KERNEL_VERSION ?= $(shell uname -r)
 KERNEL_DIR ?= /lib/modules/$(KERNEL_VERSION)/build
 PWD := $(shell pwd)

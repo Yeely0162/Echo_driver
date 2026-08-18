@@ -1,12 +1,17 @@
 #!/bin/bash
-
+MODULE_DRIVER_PREFIX="sun60i-a733-"
 MODULE_DRIVER_NAME="lg-touch"
 
-echo "开始卸载 ${MODULE_DRIVER_NAME} 驱动喵"
+echo "开始卸载 ${MODULE_DRIVER_NAME} 驱动"
+
+# # # 删除内核模块
+# echo "删除内核 /lib/modules/$(uname -r)/kernel/drivers/input/touchscreen/ ..."
+# sudo rm -f sw42000_touchscreen.ko /lib/modules/$(uname -r)/kernel/drivers/input/touchscreen/
+
 
 # 删除设备树 overlay
 echo "删除设备树 overlay ..."
-sudo rm -f /boot/dts/allwinner/overlays/*${MODULE_DRIVER_NAME}.dtbo
+sudo rm -f /boot/dts/allwinner/overlays/$MODULE_DRIVER_PREFIX$MODULE_DRIVER_NAME.dtbo
 
 # 从 /boot/orangepiEnv.txt 中移除 overlay 配置
 echo "从 /boot/orangepiEnv.txt 中移除 overlay 配置 ..."
