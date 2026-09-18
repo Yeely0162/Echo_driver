@@ -1,0 +1,2284 @@
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index a61bb1283..88e77d378 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -953,3 +953,12 @@ config CHARGER_QCOM_SMB2
+ 	  in PMI8998 and related PMICs.
+ 
+ endif # POWER_SUPPLY
++
++
++config BATTERY_BQ27220
++	tristate "TI BQ27220 native fuel gauge"
++	depends on I2C
++	select POWER_SUPPLY
++	help
++	  Native support for the Texas Instruments BQ27220
++	  single-cell CEDV fuel gauge.
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index a8a9fa6de..f53bb12f9 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -111,3 +111,4 @@ obj-$(CONFIG_BATTERY_SURFACE)	+= surface_battery.o
+ obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
+ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
+ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_pmi8998_charger.o
++obj-$(CONFIG_BATTERY_BQ27220) += bq27220.o
+diff --git a/drivers/power/supply/bq27220.c b/drivers/power/supply/bq27220.c
+new file mode 100644
+index 000000000..d806d2664
+--- /dev/null
++++ b/drivers/power/supply/bq27220.c
+@@ -0,0 +1,719 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * TI BQ27220 single-cell CEDV fuel gauge
++ *
++ * Native Linux power_supply driver.
++ *
++ * The command definitions and units are based on:
++ *   TI BQ27220 Technical Reference Manual, SLUUBD4A.
++ *
++ * Phase 1:
++ *   - native I2C command transaction
++ *   - standard measurement commands
++ *   - Linux power_supply integration
++ *   - BQ27220-specific read-only sysfs diagnostics
++ *   - polling, because this board does not connect SOC_INT/GPOUT
++ *
++ * Deliberately NOT performed automatically:
++ *   - unseal
++ *   - CONFIG_UPDATE
++ *   - Data Memory writes
++ *   - calibration writes
++ *   - OTP programming
++ *
++ * Those operations require explicit user-space control and
++ * validation and will be added as a separate interface.
++ */
++
++#include <linux/bitops.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/power_supply.h>
++#include <linux/slab.h>
++#include <linux/workqueue.h>
++
++#include <linux/power/bq27220.h>
++
++#define BQ27220_POLL_INTERVAL_MS	5000
++
++struct bq27220_state {
++	u16 temperature;
++	u16 voltage;
++	s16 current_ma;
++	u16 battery_status;
++
++	u16 remaining_capacity;
++	u16 full_charge_capacity;
++	u16 average_current;
++
++	u16 time_to_empty;
++	u16 time_to_full;
++
++	s16 standby_current;
++	u16 standby_time_to_empty;
++
++	s16 max_load_current;
++	u16 max_load_time_to_empty;
++
++	u16 raw_coulomb_count;
++	s16 average_power;
++
++	u16 internal_temperature;
++	u16 cycle_count;
++	u16 relative_soc;
++	u16 state_of_health;
++
++	u16 charging_voltage;
++	u16 charging_current;
++
++	u16 btp_discharge_set;
++	u16 btp_charge_set;
++
++	u16 operation_status;
++	u16 design_capacity;
++
++	u16 raw_current;
++	u16 raw_voltage;
++	u16 raw_internal_temperature;
++
++	bool time_to_empty_valid;
++	bool time_to_full_valid;
++
++	bool valid;
++};
++
++struct bq27220_device {
++	struct device *dev;
++	struct i2c_client *client;
++	struct power_supply *psy;
++
++	struct delayed_work work;
++	struct mutex lock;
++
++	struct bq27220_state state;
++};
++
++static int bq27220_read_word(struct bq27220_device *bq, u8 command,
++			     u16 *value)
++{
++	struct i2c_msg msgs[2];
++	u8 reg = command;
++	u8 data[2];
++	int ret;
++
++	msgs[0].addr = bq->client->addr;
++	msgs[0].flags = 0;
++	msgs[0].len = 1;
++	msgs[0].buf = &reg;
++
++	msgs[1].addr = bq->client->addr;
++	msgs[1].flags = I2C_M_RD;
++	msgs[1].len = 2;
++	msgs[1].buf = data;
++
++	ret = i2c_transfer(bq->client->adapter, msgs, ARRAY_SIZE(msgs));
++	if (ret < 0)
++		return ret;
++	if (ret != ARRAY_SIZE(msgs))
++		return -EIO;
++
++	/* BQ27220 standard data is little-endian. */
++	*value = (u16)data[0] | ((u16)data[1] << 8);
++
++	return 0;
++}
++
++static int bq27220_read_required(struct bq27220_device *bq)
++{
++	struct bq27220_state s = {};
++	int ret;
++
++	ret = bq27220_read_word(bq, BQ27220_CMD_TEMPERATURE,
++				&s.temperature);
++	if (ret)
++		return ret;
++
++	ret = bq27220_read_word(bq, BQ27220_CMD_VOLTAGE, &s.voltage);
++	if (ret)
++		return ret;
++
++	ret = bq27220_read_word(bq, BQ27220_CMD_BATTERY_STATUS,
++				&s.battery_status);
++	if (ret)
++		return ret;
++
++	{
++		u16 raw_current;
++
++		ret = bq27220_read_word(bq, BQ27220_CMD_CURRENT,
++					&raw_current);
++		if (ret)
++			return ret;
++
++		s.current_ma = (s16)raw_current;
++	}
++
++	ret = bq27220_read_word(bq, BQ27220_CMD_REMAINING_CAPACITY,
++				&s.remaining_capacity);
++	if (ret)
++		return ret;
++
++	ret = bq27220_read_word(bq, BQ27220_CMD_FULL_CHARGE_CAPACITY,
++				&s.full_charge_capacity);
++	if (ret)
++		return ret;
++
++	ret = bq27220_read_word(bq, BQ27220_CMD_AVERAGE_CURRENT,
++				&s.average_current);
++	if (ret)
++		return ret;
++
++	ret = bq27220_read_word(bq, BQ27220_CMD_TIME_TO_EMPTY,
++				&s.time_to_empty);
++	if (ret)
++		s.time_to_empty_valid = false;
++	else
++		s.time_to_empty_valid = s.time_to_empty != 0xffff;
++
++	ret = bq27220_read_word(bq, BQ27220_CMD_TIME_TO_FULL,
++				&s.time_to_full);
++	if (ret)
++		s.time_to_full_valid = false;
++	else
++		s.time_to_full_valid = s.time_to_full != 0xffff;
++
++	if (bq27220_read_word(bq, BQ27220_CMD_STANDBY_CURRENT,
++				(u16 *)&s.standby_current))
++		s.standby_current = 0;
++
++	if (bq27220_read_word(bq, BQ27220_CMD_STANDBY_TIME_TO_EMPTY,
++				&s.standby_time_to_empty))
++		s.standby_time_to_empty = 0xffff;
++
++	if (bq27220_read_word(bq, BQ27220_CMD_MAX_LOAD_CURRENT,
++				(u16 *)&s.max_load_current))
++		s.max_load_current = 0;
++
++	if (bq27220_read_word(bq, BQ27220_CMD_MAX_LOAD_TIME_TO_EMPTY,
++				&s.max_load_time_to_empty))
++		s.max_load_time_to_empty = 0xffff;
++
++	if (bq27220_read_word(bq, BQ27220_CMD_RAW_COULOMB_COUNT,
++				&s.raw_coulomb_count))
++		s.raw_coulomb_count = 0;
++
++	if (bq27220_read_word(bq, BQ27220_CMD_AVERAGE_POWER,
++				(u16 *)&s.average_power))
++		s.average_power = 0;
++
++	if (bq27220_read_word(bq, BQ27220_CMD_INTERNAL_TEMPERATURE,
++				&s.internal_temperature))
++		s.internal_temperature = 0;
++
++	if (bq27220_read_word(bq, BQ27220_CMD_CYCLE_COUNT,
++				&s.cycle_count))
++		s.cycle_count = 0;
++
++	ret = bq27220_read_word(bq, BQ27220_CMD_RELATIVE_SOC,
++				&s.relative_soc);
++	if (ret)
++		return ret;
++
++	ret = bq27220_read_word(bq, BQ27220_CMD_STATE_OF_HEALTH,
++				&s.state_of_health);
++	if (ret)
++		return ret;
++
++	if (bq27220_read_word(bq, BQ27220_CMD_CHARGING_VOLTAGE,
++				&s.charging_voltage))
++		s.charging_voltage = 0xffff;
++
++	if (bq27220_read_word(bq, BQ27220_CMD_CHARGING_CURRENT,
++				&s.charging_current))
++		s.charging_current = 0xffff;
++
++	if (bq27220_read_word(bq, BQ27220_CMD_BTP_DISCHARGE_SET,
++				&s.btp_discharge_set))
++		s.btp_discharge_set = 0;
++
++	if (bq27220_read_word(bq, BQ27220_CMD_BTP_CHARGE_SET,
++				&s.btp_charge_set))
++		s.btp_charge_set = 0;
++
++	ret = bq27220_read_word(bq, BQ27220_CMD_OPERATION_STATUS,
++				&s.operation_status);
++	if (ret)
++		return ret;
++
++	ret = bq27220_read_word(bq, BQ27220_CMD_DESIGN_CAPACITY,
++				&s.design_capacity);
++	if (ret)
++		return ret;
++
++	if (bq27220_read_word(bq, BQ27220_CMD_RAW_CURRENT,
++				(u16 *)&s.raw_current))
++		s.raw_current = 0;
++
++	if (bq27220_read_word(bq, BQ27220_CMD_RAW_VOLTAGE,
++				&s.raw_voltage))
++		s.raw_voltage = 0;
++
++	if (bq27220_read_word(bq, BQ27220_CMD_RAW_INT_TEMP,
++				&s.raw_internal_temperature))
++		s.raw_internal_temperature = 0;
++
++	s.valid = true;
++	bq->state = s;
++
++	return 0;
++}
++
++static int bq27220_update(struct bq27220_device *bq)
++{
++	int ret;
++
++	mutex_lock(&bq->lock);
++	ret = bq27220_read_required(bq);
++	mutex_unlock(&bq->lock);
++
++	if (ret)
++		dev_err_ratelimited(bq->dev,
++				    "BQ27220 read failed: %d\n", ret);
++	else
++		power_supply_changed(bq->psy);
++
++	return ret;
++}
++
++static int bq27220_status(struct bq27220_device *bq)
++{
++	const struct bq27220_state *s = &bq->state;
++
++	/*
++	 * BQ27220 BatteryStatus()[DSG]:
++	 *   DSG = 1: discharge
++	 *   DSG = 0: charge or relaxation
++	 *
++	 * Current() is signed; charging is negative and
++	 * discharging is positive.
++	 */
++	if (s->battery_status & BQ27220_BS_FC)
++		return POWER_SUPPLY_STATUS_FULL;
++
++	if (s->battery_status & BQ27220_BS_DSG)
++		return POWER_SUPPLY_STATUS_DISCHARGING;
++
++	if (s->current_ma < 0)
++		return POWER_SUPPLY_STATUS_CHARGING;
++
++	return POWER_SUPPLY_STATUS_NOT_CHARGING;
++}
++
++static int bq27220_health(struct bq27220_device *bq)
++{
++	if (bq->state.battery_status &
++	    (BQ27220_BS_OTC | BQ27220_BS_OTD))
++		return POWER_SUPPLY_HEALTH_OVERHEAT;
++
++	if (bq->state.battery_status & BQ27220_BS_OCVFAIL)
++		return POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
++
++	if (!(bq->state.battery_status & BQ27220_BS_BATTPRES))
++		return POWER_SUPPLY_HEALTH_UNKNOWN;
++
++	return POWER_SUPPLY_HEALTH_GOOD;
++}
++
++static enum power_supply_property bq27220_properties[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
++
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_TEMP,
++
++	POWER_SUPPLY_PROP_CHARGE_NOW,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++
++	POWER_SUPPLY_PROP_CURRENT_AVG,
++	POWER_SUPPLY_PROP_POWER_AVG,
++
++	POWER_SUPPLY_PROP_CYCLE_COUNT,
++	POWER_SUPPLY_PROP_TIME_TO_EMPTY_NOW,
++	POWER_SUPPLY_PROP_TIME_TO_FULL_NOW,
++
++	POWER_SUPPLY_PROP_MANUFACTURER,
++	POWER_SUPPLY_PROP_MODEL_NAME,
++};
++
++static int bq27220_get_property(struct power_supply *psy,
++				enum power_supply_property psp,
++				union power_supply_propval *val)
++{
++	struct bq27220_device *bq = power_supply_get_drvdata(psy);
++	const struct bq27220_state *s = &bq->state;
++
++	mutex_lock(&bq->lock);
++
++	if (!s->valid &&
++	    psp != POWER_SUPPLY_PROP_PRESENT &&
++	    psp != POWER_SUPPLY_PROP_MODEL_NAME &&
++	    psp != POWER_SUPPLY_PROP_MANUFACTURER) {
++		mutex_unlock(&bq->lock);
++		return -EIO;
++	}
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		val->intval = bq27220_status(bq);
++		break;
++
++	case POWER_SUPPLY_PROP_HEALTH:
++		val->intval = bq27220_health(bq);
++		break;
++
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval =
++			!!(s->battery_status & BQ27220_BS_BATTPRES);
++		break;
++
++	case POWER_SUPPLY_PROP_CAPACITY:
++		val->intval = min_t(u16, s->relative_soc, 100);
++		break;
++
++	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
++		/*
++		 * This is only the generic Linux presentation level.
++		 * UPS warning policy is NOT hard-coded here.
++		 */
++		if (s->relative_soc >= 100)
++			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_FULL;
++		else if (s->relative_soc == 0)
++			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL;
++		else if (s->relative_soc <= 10)
++			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_LOW;
++		else
++			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_NORMAL;
++		break;
++
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		val->intval = (int)s->voltage * 1000;
++		break;
++
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		/* BQ27220 mA -> Linux uA, same sign */
++		val->intval = (int)s->current_ma * 1000;
++		break;
++
++	case POWER_SUPPLY_PROP_TEMP:
++		/*
++		 * BQ27220 Temperature() is 0.1 K.
++		 * Linux power_supply TEMP is 0.1 degC.
++		 *
++		 * Integer conversion to the nearest representable
++		 * 0.1 degC value.
++		 */
++		val->intval = (int)s->temperature - 2732;
++		break;
++
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++		val->intval = (int)s->remaining_capacity * 1000;
++		break;
++
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++		val->intval = (int)s->full_charge_capacity * 1000;
++		break;
++
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		val->intval = (int)s->design_capacity * 1000;
++		break;
++
++	case POWER_SUPPLY_PROP_CURRENT_AVG:
++		val->intval = (int)(s16)s->average_current * 1000;
++		break;
++
++	case POWER_SUPPLY_PROP_POWER_AVG:
++		val->intval = (int)(s16)s->average_power * 1000;
++		break;
++
++	case POWER_SUPPLY_PROP_CYCLE_COUNT:
++		val->intval = s->cycle_count;
++		break;
++
++	case POWER_SUPPLY_PROP_TIME_TO_EMPTY_NOW:
++		if (!s->time_to_empty_valid) {
++			mutex_unlock(&bq->lock);
++			return -ENODATA;
++		}
++		val->intval = (int)s->time_to_empty * 60;
++		break;
++
++	case POWER_SUPPLY_PROP_TIME_TO_FULL_NOW:
++		if (!s->time_to_full_valid ||
++		    s->time_to_full == 0xffff) {
++			mutex_unlock(&bq->lock);
++			return -ENODATA;
++		}
++		val->intval = (int)s->time_to_full * 60;
++		break;
++
++	case POWER_SUPPLY_PROP_MANUFACTURER:
++		val->strval = "Texas Instruments";
++		break;
++
++	case POWER_SUPPLY_PROP_MODEL_NAME:
++		val->strval = "BQ27220";
++		break;
++
++	default:
++		mutex_unlock(&bq->lock);
++		return -EINVAL;
++	}
++
++	mutex_unlock(&bq->lock);
++	return 0;
++}
++
++/*
++ * BQ27220-specific read-only diagnostics.
++ *
++ * These do not duplicate the Linux power_supply API and therefore
++ * expose values that have no direct standard power_supply property.
++ */
++
++#define BQ27220_ATTR_U16(_name, _field)					\
++static ssize_t _name##_show(struct device *dev,				\
++			    struct device_attribute *attr, char *buf)	\
++{									\
++	struct bq27220_device *bq = dev_get_drvdata(dev);			\
++	u16 value;							\
++	mutex_lock(&bq->lock);						\
++	value = bq->state._field;					\
++	mutex_unlock(&bq->lock);					\
++	return sysfs_emit(buf, "%u\n", value);				\
++}									\
++static DEVICE_ATTR_RO(_name)
++
++#define BQ27220_ATTR_S16(_name, _field)					\
++static ssize_t _name##_show(struct device *dev,				\
++			    struct device_attribute *attr, char *buf)	\
++{									\
++	struct bq27220_device *bq = dev_get_drvdata(dev);			\
++	s16 value;							\
++	mutex_lock(&bq->lock);						\
++	value = bq->state._field;					\
++	mutex_unlock(&bq->lock);					\
++	return sysfs_emit(buf, "%d\n", value);				\
++}									\
++static DEVICE_ATTR_RO(_name)
++
++BQ27220_ATTR_S16(average_current_ma, average_current);
++BQ27220_ATTR_S16(standby_current_ma, standby_current);
++BQ27220_ATTR_S16(max_load_current_ma, max_load_current);
++BQ27220_ATTR_S16(average_power_mw, average_power);
++
++BQ27220_ATTR_U16(standby_time_to_empty_min, standby_time_to_empty);
++BQ27220_ATTR_U16(max_load_time_to_empty_min, max_load_time_to_empty);
++BQ27220_ATTR_U16(raw_coulomb_count, raw_coulomb_count);
++
++BQ27220_ATTR_U16(internal_temperature_deci_kelvin,
++		 internal_temperature);
++BQ27220_ATTR_U16(charging_voltage_mv, charging_voltage);
++BQ27220_ATTR_U16(charging_current_ma, charging_current);
++
++BQ27220_ATTR_U16(btp_discharge_set_mah, btp_discharge_set);
++BQ27220_ATTR_U16(btp_charge_set_mah, btp_charge_set);
++
++BQ27220_ATTR_U16(battery_status, battery_status);
++BQ27220_ATTR_U16(operation_status, operation_status);
++
++BQ27220_ATTR_U16(raw_current, raw_current);
++BQ27220_ATTR_U16(raw_voltage, raw_voltage);
++BQ27220_ATTR_U16(raw_internal_temperature,
++		 raw_internal_temperature);
++
++static ssize_t temperature_kelvin_deci_show(
++	struct device *dev,
++	struct device_attribute *attr,
++	char *buf)
++{
++	struct bq27220_device *bq = dev_get_drvdata(dev);
++	u16 value;
++
++	mutex_lock(&bq->lock);
++	value = bq->state.temperature;
++	mutex_unlock(&bq->lock);
++
++	return sysfs_emit(buf, "%u\n", value);
++}
++static DEVICE_ATTR_RO(temperature_kelvin_deci);
++
++static ssize_t soc_show(struct device *dev,
++			struct device_attribute *attr,
++			char *buf)
++{
++	struct bq27220_device *bq = dev_get_drvdata(dev);
++	u16 value;
++
++	mutex_lock(&bq->lock);
++	value = bq->state.relative_soc;
++	mutex_unlock(&bq->lock);
++
++	return sysfs_emit(buf, "%u\n", value);
++}
++static DEVICE_ATTR_RO(soc);
++
++static ssize_t soh_show(struct device *dev,
++			struct device_attribute *attr,
++			char *buf)
++{
++	struct bq27220_device *bq = dev_get_drvdata(dev);
++	u16 value;
++
++	mutex_lock(&bq->lock);
++	value = bq->state.state_of_health;
++	mutex_unlock(&bq->lock);
++
++	return sysfs_emit(buf, "%u\n", value);
++}
++static DEVICE_ATTR_RO(soh);
++
++static struct attribute *bq27220_attrs[] = {
++	&dev_attr_average_current_ma.attr,
++	&dev_attr_standby_current_ma.attr,
++	&dev_attr_max_load_current_ma.attr,
++	&dev_attr_average_power_mw.attr,
++
++	&dev_attr_standby_time_to_empty_min.attr,
++	&dev_attr_max_load_time_to_empty_min.attr,
++	&dev_attr_raw_coulomb_count.attr,
++
++	&dev_attr_internal_temperature_deci_kelvin.attr,
++	&dev_attr_temperature_kelvin_deci.attr,
++
++	&dev_attr_charging_voltage_mv.attr,
++	&dev_attr_charging_current_ma.attr,
++
++	&dev_attr_btp_discharge_set_mah.attr,
++	&dev_attr_btp_charge_set_mah.attr,
++
++	&dev_attr_battery_status.attr,
++	&dev_attr_operation_status.attr,
++
++	&dev_attr_raw_current.attr,
++	&dev_attr_raw_voltage.attr,
++	&dev_attr_raw_internal_temperature.attr,
++
++	&dev_attr_soc.attr,
++	&dev_attr_soh.attr,
++	NULL,
++};
++
++static const struct attribute_group bq27220_attr_group = {
++	.attrs = bq27220_attrs,
++};
++
++static void bq27220_work(struct work_struct *work)
++{
++	struct bq27220_device *bq =
++		container_of(to_delayed_work(work),
++			     struct bq27220_device, work);
++
++	bq27220_update(bq);
++
++	schedule_delayed_work(&bq->work,
++			      msecs_to_jiffies(BQ27220_POLL_INTERVAL_MS));
++}
++
++static const struct power_supply_desc bq27220_psy_desc = {
++	.name = "bq27220",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = bq27220_properties,
++	.num_properties = ARRAY_SIZE(bq27220_properties),
++	.get_property = bq27220_get_property,
++};
++
++static int bq27220_probe(struct i2c_client *client)
++{
++	struct bq27220_device *bq;
++	struct power_supply_config psy_cfg = {};
++	int ret;
++
++	bq = devm_kzalloc(&client->dev, sizeof(*bq), GFP_KERNEL);
++	if (!bq)
++		return -ENOMEM;
++
++	bq->dev = &client->dev;
++	bq->client = client;
++
++	mutex_init(&bq->lock);
++	INIT_DELAYED_WORK(&bq->work, bq27220_work);
++
++	i2c_set_clientdata(client, bq);
++
++	psy_cfg.of_node = client->dev.of_node;
++	psy_cfg.drv_data = bq;
++
++	bq->psy = devm_power_supply_register(&client->dev,
++					     &bq27220_psy_desc,
++					     &psy_cfg);
++	if (IS_ERR(bq->psy))
++		return dev_err_probe(&client->dev,
++				     PTR_ERR(bq->psy),
++				     "failed to register power supply\n");
++
++	ret = devm_device_add_group(&client->dev, &bq27220_attr_group);
++	if (ret)
++		return dev_err_probe(&client->dev, ret,
++				     "failed to create diagnostics\n");
++
++	ret = bq27220_update(bq);
++	if (ret)
++		return dev_err_probe(&client->dev, ret,
++				     "failed initial BQ27220 read\n");
++
++	schedule_delayed_work(&bq->work,
++			      msecs_to_jiffies(BQ27220_POLL_INTERVAL_MS));
++
++	return 0;
++}
++
++static void bq27220_remove(struct i2c_client *client)
++{
++	struct bq27220_device *bq = i2c_get_clientdata(client);
++
++	cancel_delayed_work_sync(&bq->work);
++}
++
++static const struct i2c_device_id bq27220_id[] = {
++	{ "bq27220", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, bq27220_id);
++
++static const struct of_device_id bq27220_of_match[] = {
++	{ .compatible = "ti,bq27220" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bq27220_of_match);
++
++static struct i2c_driver bq27220_driver = {
++	.driver = {
++		.name = "bq27220",
++		.of_match_table = bq27220_of_match,
++	},
++	.probe = bq27220_probe,
++	.remove = bq27220_remove,
++	.id_table = bq27220_id,
++};
++
++module_i2c_driver(bq27220_driver);
++
++MODULE_AUTHOR("Yeely / OpenAI");
++MODULE_DESCRIPTION("TI BQ27220 native fuel gauge driver");
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/power/bq27220.h b/include/linux/power/bq27220.h
+new file mode 100644
+index 000000000..00b2b5ba9
+--- /dev/null
++++ b/include/linux/power/bq27220.h
+@@ -0,0 +1,146 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_POWER_BQ27220_H
++#define _LINUX_POWER_BQ27220_H
++
++#include <linux/bits.h>
++
++/*
++ * TI BQ27220
++ *
++ * Standard command interface:
++ * each command is selected by writing the command byte and then
++ * reading/writing the associated 16-bit little-endian value.
++ */
++
++#define BQ27220_I2C_ADDR			0x55
++
++/* Standard Commands */
++#define BQ27220_CMD_CONTROL			0x00
++#define BQ27220_CMD_AT_RATE			0x02
++#define BQ27220_CMD_AT_RATE_TTE		0x04
++#define BQ27220_CMD_TEMPERATURE		0x06
++#define BQ27220_CMD_VOLTAGE			0x08
++#define BQ27220_CMD_BATTERY_STATUS		0x0a
++#define BQ27220_CMD_CURRENT			0x0c
++#define BQ27220_CMD_REMAINING_CAPACITY	0x10
++#define BQ27220_CMD_FULL_CHARGE_CAPACITY	0x12
++#define BQ27220_CMD_AVERAGE_CURRENT		0x14
++#define BQ27220_CMD_TIME_TO_EMPTY		0x16
++#define BQ27220_CMD_TIME_TO_FULL		0x18
++#define BQ27220_CMD_STANDBY_CURRENT		0x1a
++#define BQ27220_CMD_STANDBY_TIME_TO_EMPTY	0x1c
++#define BQ27220_CMD_MAX_LOAD_CURRENT		0x1e
++#define BQ27220_CMD_MAX_LOAD_TIME_TO_EMPTY	0x20
++#define BQ27220_CMD_RAW_COULOMB_COUNT		0x22
++#define BQ27220_CMD_AVERAGE_POWER		0x24
++#define BQ27220_CMD_INTERNAL_TEMPERATURE	0x28
++#define BQ27220_CMD_CYCLE_COUNT		0x2a
++#define BQ27220_CMD_RELATIVE_SOC		0x2c
++#define BQ27220_CMD_STATE_OF_HEALTH		0x2e
++#define BQ27220_CMD_CHARGING_VOLTAGE		0x30
++#define BQ27220_CMD_CHARGING_CURRENT		0x32
++#define BQ27220_CMD_BTP_DISCHARGE_SET		0x34
++#define BQ27220_CMD_BTP_CHARGE_SET		0x36
++#define BQ27220_CMD_OPERATION_STATUS		0x3a
++#define BQ27220_CMD_DESIGN_CAPACITY		0x3c
++
++/* Additional standard/raw commands */
++#define BQ27220_CMD_MAC_DATA			0x40
++#define BQ27220_CMD_MAC_DATA_SUM		0x60
++#define BQ27220_CMD_MAC_DATA_LEN		0x61
++#define BQ27220_CMD_ANALOG_COUNT		0x79
++#define BQ27220_CMD_RAW_CURRENT		0x7a
++#define BQ27220_CMD_RAW_VOLTAGE		0x7c
++#define BQ27220_CMD_RAW_INT_TEMP		0x7e
++
++/*
++ * BatteryStatus():
++ *
++ * Low byte:
++ *   bit 0 DSG
++ *   bit 1 SYSDWN
++ *   bit 2 TDA
++ *   bit 3 BATTPRES
++ *   bit 4 AUTH_GD
++ *   bit 5 OCVGD
++ *   bit 6 TCA
++ *
++ * High byte:
++ *   bit 0 CHGINH
++ *   bit 1 FC
++ *   bit 2 OTD
++ *   bit 3 OTC
++ *   bit 4 SLEEP
++ *   bit 5 OCVFAIL
++ *   bit 6 OCVCOMP
++ *   bit 7 FD
++ */
++#define BQ27220_BS_DSG			BIT(0)
++#define BQ27220_BS_SYSDWN		BIT(1)
++#define BQ27220_BS_TDA			BIT(2)
++#define BQ27220_BS_BATTPRES		BIT(3)
++#define BQ27220_BS_AUTH_GD		BIT(4)
++#define BQ27220_BS_OCVGD		BIT(5)
++#define BQ27220_BS_TCA			BIT(6)
++
++#define BQ27220_BS_CHGINH		BIT(8)
++#define BQ27220_BS_FC			BIT(9)
++#define BQ27220_BS_OTD			BIT(10)
++#define BQ27220_BS_OTC			BIT(11)
++#define BQ27220_BS_SLEEP		BIT(12)
++#define BQ27220_BS_OCVFAIL		BIT(13)
++#define BQ27220_BS_OCVCOMP		BIT(14)
++#define BQ27220_BS_FD			BIT(15)
++
++/*
++ * OperationStatus():
++ *
++ * Low byte:
++ *   bit 0 CALMD
++ *   bit 1 SEC0
++ *   bit 2 SEC1
++ *   bit 3 EDV2
++ *   bit 4 VDQ
++ *   bit 5 INITCOMP
++ *   bit 6 SMTH
++ *   bit 7 BTPINT
++ *
++ * High byte:
++ *   bit 2 CFGUPDATE
++ */
++#define BQ27220_OS_CALMD			BIT(0)
++#define BQ27220_OS_SEC0			BIT(1)
++#define BQ27220_OS_SEC1			BIT(2)
++#define BQ27220_OS_EDV2			BIT(3)
++#define BQ27220_OS_VDQ			BIT(4)
++#define BQ27220_OS_INITCOMP			BIT(5)
++#define BQ27220_OS_SMTH			BIT(6)
++#define BQ27220_OS_BTPINT			BIT(7)
++#define BQ27220_OS_CFGUPDATE			BIT(10)
++
++/* Control/Manufacturer Access subcommands */
++#define BQ27220_CTRL_CONTROL_STATUS		0x0000
++#define BQ27220_CTRL_DEVICE_NUMBER		0x0001
++#define BQ27220_CTRL_FW_VERSION		0x0002
++#define BQ27220_CTRL_HW_VERSION		0x0003
++#define BQ27220_CTRL_OUTPUT_FET_CONTROL	0x0010
++#define BQ27220_CTRL_SET_PROFILE_1		0x0015
++#define BQ27220_CTRL_SET_PROFILE_2		0x0016
++#define BQ27220_CTRL_SET_PROFILE_3		0x0017
++#define BQ27220_CTRL_SET_PROFILE_4		0x0018
++#define BQ27220_CTRL_SET_PROFILE_5		0x0019
++#define BQ27220_CTRL_SET_PROFILE_6		0x001a
++#define BQ27220_CTRL_CAL_MODE			0x002c
++#define BQ27220_CTRL_CAL_TOGGLE		0x002d
++#define BQ27220_CTRL_SEALED			0x0030
++#define BQ27220_CTRL_RESET			0x0041
++#define BQ27220_CTRL_OPERATION_STATUS		0x0054
++#define BQ27220_CTRL_GAUGING_STATUS		0x0056
++#define BQ27220_CTRL_EXIT_CAL			0x0080
++#define BQ27220_CTRL_ENTER_CAL			0x0081
++#define BQ27220_CTRL_ENTER_CFG_UPDATE		0x0090
++#define BQ27220_CTRL_EXIT_CFG_UPDATE_REINIT	0x0091
++#define BQ27220_CTRL_EXIT_CFG_UPDATE		0x0092
++#define BQ27220_CTRL_ENTER_ROM			0x0f00
++
++#endif
+
+diff --git a/arch/arm64/boot/dts/allwinner/overlay/sun60i-a733-ups-bq27220.dts b/arch/arm64/boot/dts/allwinner/overlay/sun60i-a733-ups-bq27220.dts
+new file mode 100644
+index 000000000..8ca5a8ea4
+--- /dev/null
++++ b/arch/arm64/boot/dts/allwinner/overlay/sun60i-a733-ups-bq27220.dts
+@@ -0,0 +1,20 @@
++/dts-v1/;
++/plugin/;
++
++/ {
++	fragment@0 {
++		target = <&twi0>;
++
++		__overlay__ {
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "okay";
++
++			bq27220: fuel-gauge@55 {
++				compatible = "ti,bq27220";
++				reg = <0x55>;
++				status = "okay";
++			};
++		};
++	};
++};
+diff --git a/arch/arm64/boot/dts/allwinner/sun60i-a733-ups-bq27220.dts b/arch/arm64/boot/dts/allwinner/sun60i-a733-ups-bq27220.dts
+new file mode 100644
+index 000000000..8ca5a8ea4
+--- /dev/null
++++ b/arch/arm64/boot/dts/allwinner/sun60i-a733-ups-bq27220.dts
+@@ -0,0 +1,20 @@
++/dts-v1/;
++/plugin/;
++
++/ {
++	fragment@0 {
++		target = <&twi0>;
++
++		__overlay__ {
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "okay";
++
++			bq27220: fuel-gauge@55 {
++				compatible = "ti,bq27220";
++				reg = <0x55>;
++				status = "okay";
++			};
++		};
++	};
++};
+diff --git a/drivers/power/supply/bq27220.c b/drivers/power/supply/bq27220.c
+index d806d2664..c7e4ee2c2 100644
+--- a/drivers/power/supply/bq27220.c
++++ b/drivers/power/supply/bq27220.c
+@@ -26,6 +26,10 @@
+  */
+ 
+ #include <linux/bitops.h>
++#include <linux/capability.h>
++#include <linux/delay.h>
++#include <linux/kstrtox.h>
++#include <linux/string.h>
+ #include <linux/i2c.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -92,6 +96,19 @@ struct bq27220_device {
+ 	struct mutex lock;
+ 
+ 	struct bq27220_state state;
++
++	/* Native BQ27220 control/configuration state. */
++	enum bq27220_security_state security_state;
++	bool cfg_update;
++
++	/* Last Control()/MAC response. */
++	u8 mac_response[32];
++	size_t mac_response_len;
++
++	/* Last Data Memory read. */
++	u8 dm_last[32];
++	size_t dm_last_len;
++	u16 dm_last_address;
+ };
+ 
+ static int bq27220_read_word(struct bq27220_device *bq, u8 command,
+@@ -288,26 +305,27 @@ static int bq27220_update(struct bq27220_device *bq)
+ 
+ static int bq27220_status(struct bq27220_device *bq)
+ {
+-	const struct bq27220_state *s = &bq->state;
+-
+-	/*
+-	 * BQ27220 BatteryStatus()[DSG]:
+-	 *   DSG = 1: discharge
+-	 *   DSG = 0: charge or relaxation
+-	 *
+-	 * Current() is signed; charging is negative and
+-	 * discharging is positive.
+-	 */
+-	if (s->battery_status & BQ27220_BS_FC)
+-		return POWER_SUPPLY_STATUS_FULL;
+-
+-	if (s->battery_status & BQ27220_BS_DSG)
+-		return POWER_SUPPLY_STATUS_DISCHARGING;
+-
+-	if (s->current_ma < 0)
+-		return POWER_SUPPLY_STATUS_CHARGING;
+-
+-	return POWER_SUPPLY_STATUS_NOT_CHARGING;
++        /*
++         * BQ27220 BatteryStatus()[DSG]:
++         *   DSG=1 -> DISCHARGE
++         *   DSG=0 -> CHARGE or RELAXATION.
++         *
++         * On this hardware the BQ27220 Current() polarity is:
++         *   positive -> charge
++         *   negative -> discharge
++         *
++         * Charger presence itself is provided by BQ25895.
++         */
++        if (bq->state.battery_status & BQ27220_BS_FC)
++                return POWER_SUPPLY_STATUS_FULL;
++
++        if (bq->state.battery_status & BQ27220_BS_DSG)
++                return POWER_SUPPLY_STATUS_DISCHARGING;
++
++        if (bq->state.current_ma > 0)
++                return POWER_SUPPLY_STATUS_CHARGING;
++
++        return POWER_SUPPLY_STATUS_NOT_CHARGING;
+ }
+ 
+ static int bq27220_health(struct bq27220_device *bq)
+@@ -618,6 +636,1108 @@ static const struct attribute_group bq27220_attr_group = {
+ 	.attrs = bq27220_attrs,
+ };
+ 
++
++/*
++ * ============================================================
++ * BQ27220_NATIVE_CONTROL_LAYER
++ * ============================================================
++ *
++ * This layer deliberately keeps the verified Phase-1
++ * power_supply implementation unchanged.
++ *
++ * Control/MAC:
++ *   0x00/0x01  Control()/CONTROL_STATUS
++ *   0x3E       Data-memory address selector
++ *   0x40..5F   MAC/Data
++ *   0x60       MACDataSum
++ *   0x61       MACDataLen
++ *
++ * The BQ27220 uses direct Data Memory addressing rather than
++ * the subclass/block scheme used by several other TI gauges.
++ */
++
++static int bq27220_write_bytes_native(struct bq27220_device *bq,
++                                      u8 command,
++                                      const u8 *data,
++                                      size_t len)
++{
++        u8 buf[34];
++        struct i2c_msg msg;
++        int ret;
++
++        if (!len || len > 32)
++                return -EINVAL;
++
++        buf[0] = command;
++        memcpy(&buf[1], data, len);
++
++        msg.addr = bq->client->addr;
++        msg.flags = 0;
++        msg.len = len + 1;
++        msg.buf = buf;
++
++        ret = i2c_transfer(bq->client->adapter, &msg, 1);
++
++        if (ret == 1)
++                return 0;
++
++        return ret < 0 ? ret : -EIO;
++}
++
++static int bq27220_read_bytes_native(struct bq27220_device *bq,
++                                     u8 command,
++                                     u8 *data,
++                                     size_t len)
++{
++        struct i2c_msg msgs[2];
++        int ret;
++
++        if (!len || len > 32)
++                return -EINVAL;
++
++        msgs[0].addr = bq->client->addr;
++        msgs[0].flags = 0;
++        msgs[0].len = 1;
++        msgs[0].buf = &command;
++
++        msgs[1].addr = bq->client->addr;
++        msgs[1].flags = I2C_M_RD;
++        msgs[1].len = len;
++        msgs[1].buf = data;
++
++        ret = i2c_transfer(bq->client->adapter, msgs, 2);
++
++        if (ret == 2)
++                return 0;
++
++        return ret < 0 ? ret : -EIO;
++}
++
++static int bq27220_native_control_write(struct bq27220_device *bq,
++                                        u16 subcmd)
++{
++        u8 low = subcmd & 0xff;
++        u8 high = (subcmd >> 8) & 0xff;
++        int ret;
++
++        /*
++         * BQ27220 Control() timing:
++         *
++         * Use individual byte writes for the high-speed I2C path.
++         *
++         * The real hardware was verified with approximately 1 ms
++         * between every Control byte packet:
++         *
++         *   0x00 low
++         *   delay
++         *   0x01 high
++         *   delay
++         *
++         * The second delay is important when the caller immediately
++         * sends another Control() word, such as the two consecutive
++         * 0xFFFF words required for FULL ACCESS.
++         */
++        ret = bq27220_write_bytes_native(
++                bq,
++                BQ27220_CMD_CONTROL,
++                &low,
++                1);
++        if (ret)
++                return ret;
++
++        usleep_range(1000, 1500);
++
++        ret = bq27220_write_bytes_native(
++                bq,
++                BQ27220_CMD_CONTROL + 1,
++                &high,
++                1);
++        if (ret)
++                return ret;
++
++        /*
++         * Keep the required bus-free interval before the next
++         * Control() packet.
++         */
++        usleep_range(1000, 1500);
++
++        return 0;
++}
++
++static int bq27220_native_control_response(
++        struct bq27220_device *bq)
++{
++        int ret;
++
++        memset(bq->mac_response, 0, sizeof(bq->mac_response));
++
++        /*
++         * TI's DEVICE_NUMBER example reads incrementally from 0x3E.
++         * Keep the complete 32-byte response available to userspace.
++         */
++        ret = bq27220_read_bytes_native(
++                bq, 0x3e,
++                bq->mac_response,
++                sizeof(bq->mac_response));
++        if (ret)
++                return ret;
++
++        bq->mac_response_len = sizeof(bq->mac_response);
++
++        return 0;
++}
++
++static int bq27220_native_control_exec(struct bq27220_device *bq,
++                                       u16 subcmd)
++{
++        int ret;
++
++        /*
++         * ENTER_ROM is intentionally not exposed through the generic
++         * control endpoint because it changes the device into ROM mode.
++         */
++        if (subcmd == BQ27220_CTRL_ENTER_ROM)
++                return -EPERM;
++
++        ret = bq27220_native_control_write(bq, subcmd);
++        if (ret)
++                return ret;
++
++        /*
++         * Control/MAC response must be available before reading 0x3E.
++         */
++        msleep(10);
++
++        return bq27220_native_control_response(bq);
++}
++
++static enum bq27220_security_state
++bq27220_native_security_from_status(u16 status)
++{
++        switch (status & BQ27220_OS_SECURITY_MASK) {
++        case 0x0002:
++                return BQ27220_SECURITY_FULL_ACCESS;
++        case 0x0004:
++                return BQ27220_SECURITY_UNSEALED;
++        default:
++                return BQ27220_SECURITY_SEALED;
++        }
++}
++
++static int bq27220_native_refresh_state(
++        struct bq27220_device *bq)
++{
++        u16 status;
++        int ret;
++
++        ret = bq27220_read_word(
++                bq,
++                BQ27220_CMD_OPERATION_STATUS,
++                &status);
++        if (ret)
++                return ret;
++
++        bq->state.operation_status = status;
++        bq->security_state =
++                bq27220_native_security_from_status(status);
++        bq->cfg_update =
++                !!(status & BQ27220_OS_CFGUPDATE);
++
++        return 0;
++}
++
++static int bq27220_native_wait_security(
++        struct bq27220_device *bq,
++        enum bq27220_security_state expected,
++        unsigned int timeout_ms)
++{
++        unsigned long deadline;
++        int ret;
++
++        deadline = jiffies + msecs_to_jiffies(timeout_ms);
++
++        do {
++                ret = bq27220_native_refresh_state(bq);
++                if (ret)
++                        return ret;
++
++                if (bq->security_state == expected)
++                        return 0;
++
++                msleep(100);
++        } while (time_before(jiffies, deadline));
++
++        return -ETIMEDOUT;
++}
++
++static int bq27220_native_wait_cfgupdate(
++        struct bq27220_device *bq,
++        bool expected)
++{
++        unsigned long deadline;
++        u16 status;
++        int ret;
++
++        /*
++         * The TRM requires at least 2 seconds after ENTER_CFG_UPDATE
++         * before the host reads CFGUPMODE.
++         *
++         * This function is also used after EXIT; polling is still
++         * preferable to assuming a fixed completion time.
++         */
++        deadline = jiffies + msecs_to_jiffies(5000);
++
++        do {
++                ret = bq27220_read_word(
++                        bq,
++                        BQ27220_CMD_OPERATION_STATUS,
++                        &status);
++                if (ret)
++                        return ret;
++
++                if (!!(status & BQ27220_OS_CFGUPDATE) == expected) {
++                        bq->state.operation_status = status;
++                        bq->security_state =
++                                bq27220_native_security_from_status(status);
++                        bq->cfg_update = expected;
++                        return 0;
++                }
++
++                msleep(100);
++        } while (time_before(jiffies, deadline));
++
++        return -ETIMEDOUT;
++}
++
++static int bq27220_native_enter_cfgupdate(
++        struct bq27220_device *bq)
++{
++        int ret;
++
++        ret = bq27220_native_refresh_state(bq);
++        if (ret)
++                return ret;
++
++        if (bq->security_state == BQ27220_SECURITY_SEALED)
++                return -EPERM;
++
++        if (bq->cfg_update)
++                return 0;
++
++        ret = bq27220_native_control_write(
++                bq,
++                BQ27220_CTRL_ENTER_CFG_UPDATE);
++        if (ret)
++                return ret;
++
++        /*
++         * TI explicitly says the host must wait at least 2 seconds
++         * before reading CFGUPMODE.
++         */
++        msleep(2100);
++
++        return bq27220_native_wait_cfgupdate(bq, true);
++}
++
++static int bq27220_native_exit_cfgupdate(
++        struct bq27220_device *bq,
++        bool reinit)
++{
++        int ret;
++
++        ret = bq27220_native_refresh_state(bq);
++        if (ret)
++                return ret;
++
++        if (!bq->cfg_update)
++                return 0;
++
++        ret = bq27220_native_control_write(
++                bq,
++                reinit ?
++                BQ27220_CTRL_EXIT_CFG_UPDATE_REINIT :
++                BQ27220_CTRL_EXIT_CFG_UPDATE);
++        if (ret)
++                return ret;
++
++        return bq27220_native_wait_cfgupdate(bq, false);
++}
++
++static u8 bq27220_native_checksum(
++        const u8 *data,
++        size_t len)
++{
++        unsigned int sum = 0;
++
++        while (len--)
++                sum += *data++;
++
++        /*
++         * TI BQ27220 checksum:
++         *   0xFF - (sum of address/data low byte)
++         */
++        return (u8)(0xff - (sum & 0xff));
++}
++
++/*
++ * Direct Data Memory read.
++ *
++ * 1. Write address LSB/MSB to 0x3E/0x3F.
++ * 2. Read data beginning at 0x40.
++ */
++static int bq27220_native_dm_read(
++        struct bq27220_device *bq,
++        u16 address,
++        u8 *data,
++        size_t len)
++{
++        u8 addr[2];
++        int ret;
++
++        if (!len || len > 32)
++                return -EINVAL;
++
++        addr[0] = address & 0xff;
++        addr[1] = (address >> 8) & 0xff;
++
++        ret = bq27220_write_bytes_native(
++                bq,
++                BQ27220_DM_ADDRESS,
++                addr,
++                2);
++        if (ret)
++                return ret;
++
++        return bq27220_read_bytes_native(
++                bq,
++                BQ27220_MAC_DATA,
++                data,
++                len);
++}
++
++/*
++ * Direct Data Memory write.
++ *
++ * The actual BQ27220 transaction is:
++ *
++ *   0x3E -> address LSB
++ *   0x3F -> address MSB
++ *   0x40... -> data, auto-increment
++ *
++ * Followed by:
++ *
++ *   0x60 -> checksum
++ *   0x61 -> total length
++ *
++ * The checksum covers address + parameter data.
++ * Parameter byte ordering is NOT changed by this layer; callers
++ * must provide bytes in the order specified by the BQ27220 data
++ * memory table.
++ */
++static int bq27220_native_dm_write(
++        struct bq27220_device *bq,
++        u16 address,
++        const u8 *data,
++        size_t len)
++{
++        u8 packet[34];
++        u8 checksum;
++        u8 total_len;
++        u8 verify[32];
++        size_t packet_len;
++        int ret;
++
++        if (!len || len > 32)
++                return -EINVAL;
++
++        if ((u32)address + len > 0x10000)
++                return -ERANGE;
++
++        packet[0] = address & 0xff;
++        packet[1] = (address >> 8) & 0xff;
++        memcpy(&packet[2], data, len);
++
++        packet_len = len + 2;
++
++        checksum = bq27220_native_checksum(
++                packet,
++                packet_len);
++
++        total_len = packet_len + 2;
++
++        /*
++         * Address + data are sent in one incremental transaction.
++         */
++        ret = bq27220_write_bytes_native(
++                bq,
++                BQ27220_DM_ADDRESS,
++                packet,
++                packet_len);
++        if (ret)
++                return ret;
++
++        ret = bq27220_write_bytes_native(
++                bq,
++                BQ27220_MAC_DATA_SUM,
++                &checksum,
++                1);
++        if (ret)
++                return ret;
++
++        ret = bq27220_write_bytes_native(
++                bq,
++                BQ27220_MAC_DATA_LEN,
++                &total_len,
++                1);
++        if (ret)
++                return ret;
++
++        /*
++         * Read-back verification.
++         */
++        ret = bq27220_native_dm_read(
++                bq,
++                address,
++                verify,
++                len);
++        if (ret)
++                return ret;
++
++        if (memcmp(verify, data, len) != 0)
++                return -EIO;
++
++        return 0;
++}
++
++static ssize_t native_security_state_show(
++        struct device *dev,
++        struct device_attribute *attr,
++        char *buf)
++{
++        struct bq27220_device *bq = dev_get_drvdata(dev);
++        const char *name;
++        int ret;
++
++        mutex_lock(&bq->lock);
++
++        ret = bq27220_native_refresh_state(bq);
++        if (ret)
++                goto out;
++
++        switch (bq->security_state) {
++        case BQ27220_SECURITY_FULL_ACCESS:
++                name = "FULL_ACCESS";
++                break;
++        case BQ27220_SECURITY_UNSEALED:
++                name = "UNSEALED";
++                break;
++        default:
++                name = "SEALED";
++                break;
++        }
++
++        ret = sysfs_emit(buf, "%s\n", name);
++
++out:
++        mutex_unlock(&bq->lock);
++        return ret;
++}
++static DEVICE_ATTR_RO(native_security_state);
++
++static ssize_t native_cfgupdate_show(
++        struct device *dev,
++        struct device_attribute *attr,
++        char *buf)
++{
++        struct bq27220_device *bq = dev_get_drvdata(dev);
++        int ret;
++
++        mutex_lock(&bq->lock);
++
++        ret = bq27220_native_refresh_state(bq);
++        if (!ret)
++                ret = sysfs_emit(
++                        buf,
++                        "%u\n",
++                        bq->cfg_update ? 1 : 0);
++
++        mutex_unlock(&bq->lock);
++        return ret;
++}
++static DEVICE_ATTR_RO(native_cfgupdate);
++
++static ssize_t native_operation_status_show(
++        struct device *dev,
++        struct device_attribute *attr,
++        char *buf)
++{
++        struct bq27220_device *bq = dev_get_drvdata(dev);
++        u16 value;
++        int ret;
++
++        mutex_lock(&bq->lock);
++
++        ret = bq27220_read_word(
++                bq,
++                BQ27220_CMD_OPERATION_STATUS,
++                &value);
++
++        if (!ret)
++                ret = sysfs_emit(
++                        buf,
++                        "0x%04x\n",
++                        value);
++
++        mutex_unlock(&bq->lock);
++        return ret;
++}
++static DEVICE_ATTR_RO(native_operation_status);
++
++static ssize_t native_control_status_show(
++        struct device *dev,
++        struct device_attribute *attr,
++        char *buf)
++{
++        struct bq27220_device *bq = dev_get_drvdata(dev);
++        u16 value;
++        int ret;
++
++        mutex_lock(&bq->lock);
++
++        ret = bq27220_read_word(
++                bq,
++                BQ27220_CMD_CONTROL,
++                &value);
++
++        if (!ret)
++                ret = sysfs_emit(
++                        buf,
++                        "0x%04x\n",
++                        value);
++
++        mutex_unlock(&bq->lock);
++        return ret;
++}
++static DEVICE_ATTR_RO(native_control_status);
++
++static ssize_t native_mac_response_show(
++        struct device *dev,
++        struct device_attribute *attr,
++        char *buf)
++{
++        struct bq27220_device *bq = dev_get_drvdata(dev);
++        ssize_t pos = 0;
++        size_t i;
++
++        mutex_lock(&bq->lock);
++
++        for (i = 0;
++             i < bq->mac_response_len &&
++             i < sizeof(bq->mac_response);
++             i++) {
++                pos += sysfs_emit_at(
++                        buf,
++                        pos,
++                        "%02x",
++                        bq->mac_response[i]);
++        }
++
++        pos += sysfs_emit_at(
++                buf,
++                pos,
++                "\n");
++
++        mutex_unlock(&bq->lock);
++
++        return pos;
++}
++static DEVICE_ATTR_RO(native_mac_response);
++
++static ssize_t native_control_store(
++        struct device *dev,
++        struct device_attribute *attr,
++        const char *buf,
++        size_t count)
++{
++        struct bq27220_device *bq = dev_get_drvdata(dev);
++        unsigned int command;
++        int ret;
++
++        if (!capable(CAP_SYS_ADMIN))
++                return -EPERM;
++
++        ret = kstrtouint(buf, 0, &command);
++        if (ret)
++                return ret;
++
++        if (command > 0xffff)
++                return -ERANGE;
++
++        mutex_lock(&bq->lock);
++
++        ret = bq27220_native_control_exec(
++                bq,
++                (u16)command);
++
++        mutex_unlock(&bq->lock);
++
++        return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(native_control);
++
++static ssize_t native_unseal_store(
++        struct device *dev,
++        struct device_attribute *attr,
++        const char *buf,
++        size_t count)
++{
++        struct bq27220_device *bq = dev_get_drvdata(dev);
++        char tmp[64];
++        char *sep;
++        unsigned int key1;
++        unsigned int key2;
++        int ret;
++
++        if (!capable(CAP_SYS_ADMIN))
++                return -EPERM;
++
++        if (!count || count >= sizeof(tmp))
++                return -EINVAL;
++
++        memcpy(tmp, buf, count);
++        tmp[count] = '\0';
++
++        sep = strchr(tmp, ':');
++        if (!sep)
++                return -EINVAL;
++
++        *sep = '\0';
++        sep++;
++
++        ret = kstrtouint(tmp, 16, &key1);
++        if (ret)
++                return ret;
++
++        ret = kstrtouint(sep, 16, &key2);
++        if (ret)
++                return ret;
++
++        if (key1 > 0xffff || key2 > 0xffff)
++                return -ERANGE;
++
++        mutex_lock(&bq->lock);
++
++        ret = bq27220_native_control_write(
++                bq,
++                (u16)key1);
++
++        if (!ret)
++                ret = bq27220_native_control_write(
++                        bq,
++                        (u16)key2);
++
++        if (!ret)
++                usleep_range(66, 100);
++
++        if (!ret)
++                ret = bq27220_native_wait_security(
++                        bq,
++                        BQ27220_SECURITY_UNSEALED,
++                        2000);
++
++        mutex_unlock(&bq->lock);
++
++        return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(native_unseal);
++
++static ssize_t native_full_access_store(
++        struct device *dev,
++        struct device_attribute *attr,
++        const char *buf,
++        size_t count)
++{
++        struct bq27220_device *bq = dev_get_drvdata(dev);
++        char tmp[64];
++        char *sep;
++        unsigned int key1;
++        unsigned int key2;
++        int ret;
++
++        if (!capable(CAP_SYS_ADMIN))
++                return -EPERM;
++
++        if (!count || count >= sizeof(tmp))
++                return -EINVAL;
++
++        memcpy(tmp, buf, count);
++        tmp[count] = '\0';
++
++        sep = strchr(tmp, ':');
++        if (!sep)
++                return -EINVAL;
++
++        *sep = '\0';
++        sep++;
++
++        ret = kstrtouint(tmp, 16, &key1);
++        if (ret)
++                return ret;
++
++        ret = kstrtouint(sep, 16, &key2);
++        if (ret)
++                return ret;
++
++        if (key1 > 0xffff || key2 > 0xffff)
++                return -ERANGE;
++
++        mutex_lock(&bq->lock);
++
++        ret = bq27220_native_refresh_state(bq);
++
++        if (!ret &&
++            bq->security_state ==
++            BQ27220_SECURITY_SEALED)
++                ret = -EPERM;
++
++        if (!ret)
++                ret = bq27220_native_control_write(
++                        bq,
++                        (u16)key1);
++
++        if (!ret)
++                ret = bq27220_native_control_write(
++                        bq,
++                        (u16)key2);
++
++        if (!ret)
++                usleep_range(66, 100);
++
++        if (!ret)
++                ret = bq27220_native_wait_security(
++                        bq,
++                        BQ27220_SECURITY_FULL_ACCESS,
++                        2000);
++
++        mutex_unlock(&bq->lock);
++
++        return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(native_full_access);
++
++static ssize_t native_seal_store(
++        struct device *dev,
++        struct device_attribute *attr,
++        const char *buf,
++        size_t count)
++{
++        struct bq27220_device *bq = dev_get_drvdata(dev);
++        unsigned int value;
++        int ret;
++
++        if (!capable(CAP_SYS_ADMIN))
++                return -EPERM;
++
++        ret = kstrtouint(buf, 0, &value);
++        if (ret)
++                return ret;
++
++        if (value != 1)
++                return -EINVAL;
++
++        mutex_lock(&bq->lock);
++
++        ret = bq27220_native_control_write(
++                bq,
++                BQ27220_CTRL_SEALED);
++
++        if (!ret)
++                msleep(10);
++
++        if (!ret)
++                ret = bq27220_native_refresh_state(bq);
++
++        mutex_unlock(&bq->lock);
++
++        return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(native_seal);
++
++static ssize_t native_cfgupdate_control_store(
++        struct device *dev,
++        struct device_attribute *attr,
++        const char *buf,
++        size_t count)
++{
++        struct bq27220_device *bq = dev_get_drvdata(dev);
++        unsigned int value;
++        int ret;
++
++        if (!capable(CAP_SYS_ADMIN))
++                return -EPERM;
++
++        ret = kstrtouint(buf, 0, &value);
++        if (ret)
++                return ret;
++
++        mutex_lock(&bq->lock);
++
++        if (value == 1)
++                ret = bq27220_native_enter_cfgupdate(bq);
++        else if (value == 0)
++                ret = bq27220_native_exit_cfgupdate(
++                        bq,
++                        true);
++        else
++                ret = -EINVAL;
++
++        mutex_unlock(&bq->lock);
++
++        return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(native_cfgupdate_control);
++
++static ssize_t native_profile_store(
++        struct device *dev,
++        struct device_attribute *attr,
++        const char *buf,
++        size_t count)
++{
++        struct bq27220_device *bq = dev_get_drvdata(dev);
++        unsigned int profile;
++        u16 command;
++        int ret;
++
++        if (!capable(CAP_SYS_ADMIN))
++                return -EPERM;
++
++        ret = kstrtouint(buf, 0, &profile);
++        if (ret)
++                return ret;
++
++        if (profile < 1 || profile > 6)
++                return -EINVAL;
++
++        command =
++                BQ27220_CTRL_SET_PROFILE_1 +
++                profile - 1;
++
++        mutex_lock(&bq->lock);
++
++        if (bq->security_state ==
++            BQ27220_SECURITY_SEALED)
++                ret = -EPERM;
++        else
++                ret = bq27220_native_control_exec(
++                        bq,
++                        command);
++
++        mutex_unlock(&bq->lock);
++
++        return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(native_profile);
++
++static ssize_t native_dm_last_show(
++        struct device *dev,
++        struct device_attribute *attr,
++        char *buf)
++{
++        struct bq27220_device *bq = dev_get_drvdata(dev);
++        ssize_t pos = 0;
++        size_t i;
++
++        mutex_lock(&bq->lock);
++
++        pos += sysfs_emit_at(
++                buf,
++                pos,
++                "address=0x%04x len=%zu data=",
++                bq->dm_last_address,
++                bq->dm_last_len);
++
++        for (i = 0; i < bq->dm_last_len; i++)
++                pos += sysfs_emit_at(
++                        buf,
++                        pos,
++                        "%02x",
++                        bq->dm_last[i]);
++
++        pos += sysfs_emit_at(buf, pos, "\n");
++
++        mutex_unlock(&bq->lock);
++
++        return pos;
++}
++static DEVICE_ATTR_RO(native_dm_last);
++
++static ssize_t native_dm_read_store(
++        struct device *dev,
++        struct device_attribute *attr,
++        const char *buf,
++        size_t count)
++{
++        struct bq27220_device *bq = dev_get_drvdata(dev);
++        unsigned int address;
++        unsigned int len;
++        char tmp[64];
++        u8 data[32];
++        int ret;
++
++        if (!capable(CAP_SYS_ADMIN))
++                return -EPERM;
++
++        if (!count || count >= sizeof(tmp))
++                return -EINVAL;
++
++        memcpy(tmp, buf, count);
++        tmp[count] = '\0';
++
++        ret = sscanf(tmp, "%x %u", &address, &len);
++        if (ret != 2)
++                return -EINVAL;
++
++        if (address > 0xffff ||
++            !len ||
++            len > 32 ||
++            address + len > 0x10000)
++                return -EINVAL;
++
++        mutex_lock(&bq->lock);
++
++        ret = bq27220_native_refresh_state(bq);
++
++        /*
++         * Data Memory access is performed in CONFIG_UPDATE.
++         */
++        if (!ret && !bq->cfg_update)
++                ret = -EPERM;
++
++        if (!ret)
++                ret = bq27220_native_dm_read(
++                        bq,
++                        (u16)address,
++                        data,
++                        len);
++
++        if (!ret) {
++                memcpy(bq->dm_last, data, len);
++                bq->dm_last_len = len;
++                bq->dm_last_address = address;
++        }
++
++        mutex_unlock(&bq->lock);
++
++        return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(native_dm_read);
++
++static ssize_t native_dm_write_store(
++        struct device *dev,
++        struct device_attribute *attr,
++        const char *buf,
++        size_t count)
++{
++        struct bq27220_device *bq = dev_get_drvdata(dev);
++        char tmp[256];
++        char *p;
++        char *tok;
++        unsigned int address;
++        u8 data[32];
++        size_t len = 0;
++        int ret;
++
++        if (!capable(CAP_SYS_ADMIN))
++                return -EPERM;
++
++        if (!count || count >= sizeof(tmp))
++                return -EINVAL;
++
++        memcpy(tmp, buf, count);
++        tmp[count] = '\0';
++
++        p = strim(tmp);
++
++        tok = strsep(&p, " \t");
++        if (!tok || !*tok)
++                return -EINVAL;
++
++        ret = kstrtouint(tok, 0, &address);
++        if (ret)
++                return ret;
++
++        while (p && *p) {
++                tok = strsep(&p, " \t");
++
++                if (!tok || !*tok)
++                        continue;
++
++                if (len >= sizeof(data))
++                        return -E2BIG;
++
++                ret = kstrtou8(tok, 16, &data[len]);
++                if (ret)
++                        return ret;
++
++                len++;
++        }
++
++        if (address > 0xffff ||
++            !len ||
++            address + len > 0x10000)
++                return -EINVAL;
++
++        mutex_lock(&bq->lock);
++
++        ret = bq27220_native_refresh_state(bq);
++
++        if (!ret && !bq->cfg_update)
++                ret = -EPERM;
++
++        if (!ret)
++                ret = bq27220_native_dm_write(
++                        bq,
++                        (u16)address,
++                        data,
++                        len);
++
++        mutex_unlock(&bq->lock);
++
++        return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(native_dm_write);
++
++/*
++ * Add Phase-2 attributes before the worker continues.
++ */
++static struct attribute *bq27220_native_attrs[] = {
++        &dev_attr_native_security_state.attr,
++        &dev_attr_native_cfgupdate.attr,
++        &dev_attr_native_cfgupdate_control.attr,
++        &dev_attr_native_operation_status.attr,
++        &dev_attr_native_control_status.attr,
++        &dev_attr_native_mac_response.attr,
++
++        &dev_attr_native_control.attr,
++        &dev_attr_native_unseal.attr,
++        &dev_attr_native_full_access.attr,
++        &dev_attr_native_seal.attr,
++
++        &dev_attr_native_profile.attr,
++        &dev_attr_native_dm_read.attr,
++        &dev_attr_native_dm_write.attr,
++        &dev_attr_native_dm_last.attr,
++
++        NULL,
++};
++
++static const struct attribute_group bq27220_native_attr_group = {
++        .attrs = bq27220_native_attrs,
++};
++
++#define BQ27220_NATIVE_CONTROL_LAYER 1
++
++
+ static void bq27220_work(struct work_struct *work)
+ {
+ 	struct bq27220_device *bq =
+@@ -654,6 +1774,20 @@ static int bq27220_probe(struct i2c_client *client)
+ 	mutex_init(&bq->lock);
+ 	INIT_DELAYED_WORK(&bq->work, bq27220_work);
+ 
++	bq->security_state = BQ27220_SECURITY_UNSEALED;
++	bq->cfg_update = false;
++	bq->mac_response_len = 0;
++	bq->dm_last_len = 0;
++
++	ret = devm_device_add_group(
++		&client->dev,
++		&bq27220_native_attr_group);
++	if (ret)
++		return dev_err_probe(
++			&client->dev,
++			ret,
++			"failed to create native control interface\n");
++
+ 	i2c_set_clientdata(client, bq);
+ 
+ 	psy_cfg.of_node = client->dev.of_node;
+diff --git a/include/linux/power/bq27220.h b/include/linux/power/bq27220.h
+index 00b2b5ba9..4c969fb92 100644
+--- a/include/linux/power/bq27220.h
++++ b/include/linux/power/bq27220.h
+@@ -143,4 +143,52 @@
+ #define BQ27220_CTRL_EXIT_CFG_UPDATE		0x0092
+ #define BQ27220_CTRL_ENTER_ROM			0x0f00
+ 
++
++/*
++ * BQ27220_PHASE2A_NATIVE
++ *
++ * TI BQ27220 TRM SLUUBD4A:
++ *   Control()/CONTROL_STATUS() 0x00/0x01
++ *   MACData()                  0x40..0x5F
++ *   MACDataSum()               0x60
++ *   MACDataLen()               0x61
++ *   Data Memory address        0x3E/0x3F
++ */
++
++#define BQ27220_PHASE2A_NATIVE             1
++
++#define BQ27220_MAC_DATA                   0x40
++#define BQ27220_MAC_DATA_SUM               0x60
++#define BQ27220_MAC_DATA_LEN               0x61
++#define BQ27220_DM_ADDRESS                 0x3e
++
++#define BQ27220_CTRL_STATUS                0x0000
++
++#define BQ27220_CTRL_BOARD_OFFSET          0x0009
++#define BQ27220_CTRL_CC_OFFSET             0x000a
++#define BQ27220_CTRL_CC_OFFSET_SAVE        0x000b
++#define BQ27220_CTRL_OCV_CMD               0x000c
++#define BQ27220_CTRL_BAT_INSERT            0x000d
++#define BQ27220_CTRL_BAT_REMOVE            0x000e
++
++#define BQ27220_CTRL_SET_SNOOZE            0x0013
++#define BQ27220_CTRL_CLEAR_SNOOZE          0x0014
++
++
++
++
++
++
++
++
++
++#define BQ27220_OS_SECURITY_MASK           \
++        (BQ27220_OS_SEC1 | BQ27220_OS_SEC0)
++
++enum bq27220_security_state {
++        BQ27220_SECURITY_FULL_ACCESS = 1,
++        BQ27220_SECURITY_UNSEALED    = 2,
++        BQ27220_SECURITY_SEALED      = 3,
++};
++
+ #endif
+
+--- /dev/null
++++ b/arch/arm64/boot/dts/allwinner/overlay/sun60i-a733-ups-bq25895.dts
+@@ -0,0 +1,33 @@
++/dts-v1/;
++/plugin/;
++
++/ {
++	fragment@0 {
++		target = <&twi0>;
++
++		__overlay__ {
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "okay";
++
++			bq25895: charger@6a {
++				compatible = "ti,bq25895";
++				reg = <0x6a>;
++				status = "okay";
++
++				/* NCR18650GA 1S charging profile */
++				ti,charge-current = <1472000>;
++				ti,battery-regulation-voltage = <4200000>;
++				ti,termination-current = <64000>;
++				ti,precharge-current = <320000>;
++
++				/* BQ25895 system voltage floor */
++				ti,minimum-sys-voltage = <3500000>;
++
++				/* BQ25895 OTG/boost parameters */
++				ti,boost-voltage = <5000000>;
++				ti,boost-max-current = <500000>;
++			};
++		};
++	};
++};
+
+--- a/arch/arm64/boot/dts/allwinner/overlay/Makefile
++++ b/arch/arm64/boot/dts/allwinner/overlay/Makefile
+@@ -34,6 +34,7 @@
+ 	sun60i-t736-pwm1.dtbo \
+ 	sun60i-a733-i2c0.dtbo \
+ 	sun60i-a733-ups-bq27220.dtbo \
++	sun60i-a733-ups-bq25895.dtbo \
+ 	sun60i-a733-i2c1.dtbo \
+ 	sun60i-a733-i2c2.dtbo \
+ 	sun60i-a733-i2c3.dtbo \
+--- a/arch/arm64/boot/dts/allwinner/overlay/Makefile
++++ b/arch/arm64/boot/dts/allwinner/overlay/Makefile
+@@ -34,6 +34,7 @@
+ 	sun60i-t736-pwm1.dtbo \
+ 	sun60i-a733-i2c0.dtbo \
+ 	sun60i-a733-ups-bq27220.dtbo \
++	sun60i-a733-ups-bq25895.dtbo \
+ 	sun60i-a733-i2c1.dtbo \
+ 	sun60i-a733-i2c2.dtbo \
+ 	sun60i-a733-i2c3.dtbo \
