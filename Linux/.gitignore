@@ -1,23 +1,25 @@
-# Local build caches / source trees
-.cache/
-.work/
-output/
+# Build/download workspace
 kernel/
 u-boot/
+output/
+external/cache/
 toolchain/
 toolchains/
-external/cache/
-external/toolchain/
+.work/
+.cache/
 
-# Build products
+# Generated images
 *.img
 *.img.*
-*.dtbo
-*.deb
 *.iso
 *.qcow2
 *.wic
 *.wic.*
+
+# Generated device-tree binaries
+*.dtbo
+
+# Kernel build products
 *.o
 *.ko
 *.mod
@@ -31,8 +33,10 @@ Image
 uImage
 uInitrd
 
-# Logs / local scratch
+# Logs / temporary files
 *.log
+*.swp
+*.swo
 *.bak
 *.before
 *.current
