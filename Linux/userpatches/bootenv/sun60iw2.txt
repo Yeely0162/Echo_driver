@@ -1,0 +1,3 @@
+verbosity=1
+bootlogo=false
+overlays=i2c0 ups-bq25895 ups-bq27220

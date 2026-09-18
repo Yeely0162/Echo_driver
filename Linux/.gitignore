@@ -1,0 +1,38 @@
+# Local build caches / source trees
+.cache/
+.work/
+output/
+kernel/
+u-boot/
+toolchain/
+toolchains/
+external/cache/
+external/toolchain/
+
+# Build products
+*.img
+*.img.*
+*.dtbo
+*.deb
+*.iso
+*.qcow2
+*.wic
+*.wic.*
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+Module.symvers
+modules.order
+System.map
+vmlinux
+Image
+uImage
+uInitrd
+
+# Logs / local scratch
+*.log
+*.bak
+*.before
+*.current
