@@ -10,9 +10,7 @@
 
 ## Current kernel patches
 
-- `0001-bq27220-native-fuel-gauge.patch`: `fe5417ed347d781e609ba00505fc6fedc3044c1c2b2235f17f546f361fb23a2f`
-- `0002-bq27220-native-control-config-dm.patch`: `e9edc465c61613402ab3002a0630f4aa706668089dc54ec81637a74c6677d0ef`
-- `0003-bq25895-overlay.patch`: `91dd5203cce2082b75d831121c6788e4d187d3389aefe7eb5494054318b25b19`
+- `0001-echo-ups-bq27220-bq25895-ship-mode.patch`: `e7bef29b5cab05d18ab665e9a07384e077a501cad6b2c388d1f7fd2ed03dd5f9`
 
 ## Data Memory hardware validation
 

@@ -70,10 +70,8 @@ sun60i-a733-ups-bq27220.dtbo
 ## Kernel patches
 
 ```text
-0001-bq27220-native-fuel-gauge.patch
-0002-bq27220-native-control-config-dm.patch
-0003-bq25895-overlay.patch
+0001-echo-ups-bq27220-bq25895-ship-mode.patch
 ```
 
-The 0001 + 0002 pair is the current validated BQ27220 implementation.
-The 0003 patch adds the current BQ25895 overlay to the kernel DT build.
+The single UPS patch contains the validated BQ27220 implementation,
+BQ25895 overlay, and BQ25895 BATFET Ship Mode support.
