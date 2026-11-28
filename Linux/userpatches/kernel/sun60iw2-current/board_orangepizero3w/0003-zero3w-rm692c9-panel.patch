@@ -1,0 +1,986 @@
+--- a/bsp/drivers/drm/panel/panel-dsi.c
++++ b/bsp/drivers/drm/panel/panel-dsi.c
+@@ -74,6 +74,173 @@
+ 		usleep_range(msec * 1000, (msec + 1) * 1000);
+ }
+ 
++/*
++ * Visionox G1392FH101GG-003 (RM692C9), 3.92" 1080x1240 AMOLED.
++ *
++ * This profile is selected through the virtual-panel's match data.  The
++ * Allwinner display path is unchanged:
++ *
++ *   dlcd1 -> dsi1 -> allwinner,virtual-panel -> allwinner,panel-dsi
++ *
++ * Power supplies, the enable GPIO and the reset GPIO still come from the
++ * child allwinner,panel-dsi node, so the verified power/reset sequencing is
++ * reused instead of being reimplemented here.
++ *
++ * The old fixed DCS 0x51 07 FF command is intentionally absent.  Linux
++ * backlight now owns brightness through panel_dsi_dcs_backlight_ops below.
++ */
++static struct display_timing visionox_rm692c9_timing = {
++	.pixelclock = { 87400000, 87400000, 87400000 },
++	.hactive = { 1080, 1080, 1080 },
++	.hfront_porch = { 28, 28, 28 },
++	.hback_porch = { 36, 36, 36 },
++	.hsync_len = { 4, 4, 4 },
++	.vactive = { 1240, 1240, 1240 },
++	.vfront_porch = { 16, 16, 16 },
++	.vback_porch = { 8, 8, 8 },
++	.vsync_len = { 4, 4, 4 },
++};
++
++static struct display_timing *visionox_rm692c9_timings[] = {
++	&visionox_rm692c9_timing,
++};
++
++static const struct display_timings visionox_rm692c9_display_timings = {
++	.num_timings = ARRAY_SIZE(visionox_rm692c9_timings),
++	.native_mode = 0,
++	.timings = visionox_rm692c9_timings,
++};
++
++static u8 visionox_rm692c9_init_fe[] = { 0xFE, 0x00 };
++static u8 visionox_rm692c9_init_c2[] = { 0xC2, 0x08 };
++static u8 visionox_rm692c9_init_35[] = { 0x35, 0x00 };
++static u8 visionox_rm692c9_init_11[] = { 0x11, 0x00 };
++static u8 visionox_rm692c9_init_29[] = { 0x29, 0x00 };
++
++/*
++ * Exit sequence: keep the DCS 0x28 / 0x10 pair the verified virtual-panel
++ * chain used to send from the overlay's panel-exit-sequence.  These are the
++ * last DCS transfers issued while the link is still up.
++ */
++static u8 visionox_rm692c9_exit_28[] = { 0x28, 0x00 };
++static u8 visionox_rm692c9_exit_10[] = { 0x10, 0x00 };
++
++static struct panel_cmd_desc visionox_rm692c9_init_cmds[] = {
++	{ .header = { MIPI_DSI_GENERIC_LONG_WRITE, 0x10, 2 },
++	  .payload = visionox_rm692c9_init_fe },
++	{ .header = { MIPI_DSI_GENERIC_LONG_WRITE, 0x10, 2 },
++	  .payload = visionox_rm692c9_init_c2 },
++	{ .header = { MIPI_DSI_GENERIC_LONG_WRITE, 0x10, 2 },
++	  .payload = visionox_rm692c9_init_35 },
++	/*
++	 * Sleep Out / Display On keep the vendor-proven generic long write
++	 * form (39 <delay> 02 <cmd> 00) from the original overlay byte for
++	 * byte; the panel did not come out of sleep when they were sent as
++	 * DCS short writes.
++	 */
++	{ .header = { MIPI_DSI_GENERIC_LONG_WRITE, 0x78, 2 },
++	  .payload = visionox_rm692c9_init_11 },
++	{ .header = { MIPI_DSI_GENERIC_LONG_WRITE, 0x50, 2 },
++	  .payload = visionox_rm692c9_init_29 },
++};
++
++static struct panel_cmd_seq visionox_rm692c9_init_seq = {
++	.cmds = visionox_rm692c9_init_cmds,
++	.cmd_cnt = ARRAY_SIZE(visionox_rm692c9_init_cmds),
++};
++
++static struct panel_cmd_desc visionox_rm692c9_exit_cmds[] = {
++	{ .header = { MIPI_DSI_DCS_LONG_WRITE, 0x10, 2 },
++	  .payload = visionox_rm692c9_exit_28 },
++	{ .header = { MIPI_DSI_DCS_LONG_WRITE, 0x78, 2 },
++	  .payload = visionox_rm692c9_exit_10 },
++};
++
++static struct panel_cmd_seq visionox_rm692c9_exit_seq = {
++	.cmds = visionox_rm692c9_exit_cmds,
++	.cmd_cnt = ARRAY_SIZE(visionox_rm692c9_exit_cmds),
++};
++
++/*
++ * Vendor High Brightness Mode / Always On Display sequences.
++ *
++ *   0xFE 0x00  manufacturer page select (page 0); the panel's brightness
++ *              register and the vendor mode commands live on that page and
++ *              the page is not guaranteed to still be 0 after a runtime
++ *              write to another page, so re-select it explicitly.
++ *   0x51       write display brightness, 12 bit: 0x0FFF is HBM, the normal
++ *              range stays 0..0x07FF.
++ *   0x39       AOD enter, 0x38 AOD exit; both need ~120 ms to settle.
++ *
++ * HBM exit is not a fixed sequence: it re-applies the user's normal
++ * brightness, which is built at runtime (see panel_dsi_hbm_set_locked()).
++ */
++static u8 visionox_rm692c9_page0[] = { 0xFE, 0x00 };
++static u8 visionox_rm692c9_hbm_on[] = { 0x51, 0x0F, 0xFF };
++static u8 visionox_rm692c9_aod_on[] = { 0x39 };
++static u8 visionox_rm692c9_aod_off[] = { 0x38 };
++
++static struct panel_cmd_desc visionox_rm692c9_hbm_enter_cmds[] = {
++	{ .header = { MIPI_DSI_DCS_LONG_WRITE, 0x00, 2 },
++	  .payload = visionox_rm692c9_page0 },
++	{ .header = { MIPI_DSI_DCS_LONG_WRITE, 0x00, 3 },
++	  .payload = visionox_rm692c9_hbm_on },
++};
++
++static struct panel_cmd_seq visionox_rm692c9_hbm_enter_seq = {
++	.cmds = visionox_rm692c9_hbm_enter_cmds,
++	.cmd_cnt = ARRAY_SIZE(visionox_rm692c9_hbm_enter_cmds),
++};
++
++static struct panel_cmd_desc visionox_rm692c9_aod_enter_cmds[] = {
++	{ .header = { MIPI_DSI_DCS_LONG_WRITE, 0x00, 2 },
++	  .payload = visionox_rm692c9_page0 },
++	{ .header = { MIPI_DSI_DCS_SHORT_WRITE, 0x78, 1 },
++	  .payload = visionox_rm692c9_aod_on },
++};
++
++static struct panel_cmd_seq visionox_rm692c9_aod_enter_seq = {
++	.cmds = visionox_rm692c9_aod_enter_cmds,
++	.cmd_cnt = ARRAY_SIZE(visionox_rm692c9_aod_enter_cmds),
++};
++
++static struct panel_cmd_desc visionox_rm692c9_aod_exit_cmds[] = {
++	{ .header = { MIPI_DSI_DCS_LONG_WRITE, 0x00, 2 },
++	  .payload = visionox_rm692c9_page0 },
++	{ .header = { MIPI_DSI_DCS_SHORT_WRITE, 0x78, 1 },
++	  .payload = visionox_rm692c9_aod_off },
++};
++
++static struct panel_cmd_seq visionox_rm692c9_aod_exit_seq = {
++	.cmds = visionox_rm692c9_aod_exit_cmds,
++	.cmd_cnt = ARRAY_SIZE(visionox_rm692c9_aod_exit_cmds),
++};
++
++static const struct panel_desc_dsi visionox_rm692c9_desc = {
++	.desc = {
++		.timings = &visionox_rm692c9_display_timings,
++		.size = {
++			.width = 65,
++			.height = 75,
++		},
++		.reset_num = 1,
++		.delay = {
++			.power = 10,
++			.reset = 20,
++		},
++		.init_seq = &visionox_rm692c9_init_seq,
++		.exit_seq = &visionox_rm692c9_exit_seq,
++	},
++	.flags = MIPI_DSI_MODE_VIDEO,
++	.format = MIPI_DSI_FMT_RGB888,
++	.lanes = 4,
++	.dcs_backlight = true,
++	.max_brightness = 2047,
++	.hbm_enter_seq = &visionox_rm692c9_hbm_enter_seq,
++	.aod_enter_seq = &visionox_rm692c9_aod_enter_seq,
++	.aod_exit_seq = &visionox_rm692c9_aod_exit_seq,
++};
++
+ static struct device *sunxi_of_get_child_panel(struct device *dev)
+ {
+ 	struct device_node *node = dev->of_node;
+@@ -120,7 +287,7 @@
+ 	struct device *dev = dsi_panel->panel.dev;
+ 	struct mipi_dsi_device *dsi = dsi_panel->dsi;
+ 	unsigned int i;
+-	int err;
++	int err, ret = 0;
+ #ifdef DSI_RX_DEBUG
+ 	u32 j;
+ 	u8 value[100];
+@@ -152,8 +319,14 @@
+ 			return -EINVAL;
+ 		}
+ 
+-		if (err < 0)
++		dev_info(dev, "DCS TX %02x type %02x len %u -> %d\n",
++			 cmd->payload[0], cmd->header.data_type,
++			 cmd->header.payload_length, err);
++		if (err < 0) {
+ 			dev_err(dev, "failed to write dcs cmd: %d\n", err);
++			if (!ret)
++				ret = err;
++		}
+ 
+ 		if (cmd->header.delay)
+ 			panel_dsi_sleep(cmd->header.delay);
+@@ -167,7 +340,7 @@
+ #endif
+ 	}
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int panel_dsi_get_modes(struct drm_panel *panel,
+@@ -252,9 +425,22 @@
+ 
+ static int panel_dsi_disable(struct drm_panel *panel)
+ {
++	struct panel_dsi *dsi_panel = to_panel_dsi(panel);
++
+ 	if (panel->backlight)
+ 		backlight_disable(panel->backlight);
+ 
++	/*
++	 * No DCS brightness write is allowed after this point.  The DSI host
++	 * still keeps the link alive until drm_panel_unprepare() and
++	 * sunxi_drm_dsi_encoder_atomic_disable() turn the PHY/clocks off.
++	 */
++	if (dsi_panel->dcs_backlight) {
++		mutex_lock(&dsi_panel->dcs_lock);
++		dsi_panel->dcs_ready = false;
++		mutex_unlock(&dsi_panel->dcs_lock);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -264,6 +450,13 @@
+ 	struct gpio_timing *timing;
+ 	int i, items, ret;
+ 
++	/* The link is about to be powered down; never issue DCS after this. */
++	if (dsi_panel->dcs_backlight) {
++		mutex_lock(&dsi_panel->dcs_lock);
++		dsi_panel->dcs_ready = false;
++		mutex_unlock(&dsi_panel->dcs_lock);
++	}
++
+ 	if (dsi_panel->desc->exit_seq)
+ 		if (dsi_panel->dsi)
+ 			panel_dsi_cmd_seq(dsi_panel, dsi_panel->desc->exit_seq);
+@@ -446,6 +639,373 @@
+ }
+ EXPORT_SYMBOL(panel_dsi_set_backlight_value);
+ 
++/* Cached normal brightness, clamped to the panel's normal (non-HBM) range. */
++static u16 panel_dsi_normal_brightness(struct panel_dsi *dsi_panel)
++{
++	struct backlight_device *bl = dsi_panel->panel.backlight;
++	unsigned int brightness = bl ? bl->props.brightness : 0;
++
++	if (brightness > dsi_panel->dcs_max_brightness)
++		brightness = dsi_panel->dcs_max_brightness;
++
++	return (u16)brightness;
++}
++
++/*
++ * Send the normal brightness (DCS 0x51, 0..2047).  The manufacturer page 0
++ * is selected first: the panel's brightness register lives there and the
++ * active page is not guaranteed to still be 0 after any vendor command.
++ *
++ * Every call logs the exact bytes handed to the MIPI DSI host, which is the
++ * only observable proof that a userspace brightness change produced a DCS
++ * transfer (the host transfer callback returns the queued length, not the
++ * panel's acknowledgement, so a zero return value proves nothing).
++ *
++ * Caller must hold dsi_panel->dcs_lock.
++ */
++static int panel_dsi_dcs_set_brightness_locked(struct panel_dsi *dsi_panel,
++					       u16 brightness)
++{
++	u8 page[2] = { 0xFE, 0x00 };
++	int ret;
++
++	ret = mipi_dsi_dcs_write_buffer(dsi_panel->dsi, page, sizeof(page));
++	if (ret < 0) {
++		dev_err(dsi_panel->dev, "DCS TX FE 00 failed: %d\n", ret);
++		return ret;
++	}
++
++	ret = mipi_dsi_dcs_set_display_brightness_large(dsi_panel->dsi,
++							brightness);
++	if (ret < 0) {
++		dev_err(dsi_panel->dev,
++			"DCS TX 51 %02x %02x failed: %d\n",
++			brightness >> 8, brightness & 0xff, ret);
++		return ret;
++	}
++
++	dev_info(dsi_panel->dev,
++		 "DCS TX FE 00, 51 %02x %02x (normal brightness %u) -> %d\n",
++		 brightness >> 8, brightness & 0xff, brightness, ret);
++
++	return 0;
++}
++
++/* Caller must hold dsi_panel->dcs_lock. */
++static int panel_dsi_hbm_set_locked(struct panel_dsi *dsi_panel, bool on)
++{
++	int ret;
++
++	if (on) {
++		if (!dsi_panel->hbm_enter_seq)
++			return -EOPNOTSUPP;
++
++		ret = panel_dsi_cmd_seq(dsi_panel,
++					dsi_panel->hbm_enter_seq);
++		if (ret < 0) {
++			dev_err(dsi_panel->dev, "failed to enter HBM: %d\n", ret);
++			return ret;
++		}
++		dsi_panel->dcs_hbm = true;
++		dev_info(dsi_panel->dev, "HBM on (DCS TX FE 00, 51 0f ff)\n");
++		return 0;
++	}
++
++	/*
++	 * HBM exit re-applies the user's normal brightness, never a fixed
++	 * maximum: the brightness requested during HBM is cached in
++	 * bl->props.brightness and restored here.
++	 */
++	dsi_panel->dcs_hbm = false;
++	ret = panel_dsi_dcs_set_brightness_locked(dsi_panel,
++					panel_dsi_normal_brightness(dsi_panel));
++	if (ret < 0) {
++		/* Keep the software state in sync with the panel. */
++		dsi_panel->dcs_hbm = true;
++		return ret;
++	}
++	dev_info(dsi_panel->dev, "HBM off, brightness restored\n");
++
++	return 0;
++}
++
++/* Caller must hold dsi_panel->dcs_lock. */
++static int panel_dsi_aod_set_locked(struct panel_dsi *dsi_panel, bool on)
++{
++	int ret;
++
++	if (on) {
++		if (!dsi_panel->aod_enter_seq)
++			return -EOPNOTSUPP;
++
++		/* HBM and AOD are mutually exclusive. */
++		if (dsi_panel->dcs_hbm) {
++			ret = panel_dsi_hbm_set_locked(dsi_panel, false);
++			if (ret < 0)
++				return ret;
++		}
++
++		ret = panel_dsi_cmd_seq(dsi_panel,
++					dsi_panel->aod_enter_seq);
++		if (ret < 0) {
++			dev_err(dsi_panel->dev, "failed to enter AOD: %d\n", ret);
++			return ret;
++		}
++		dsi_panel->dcs_aod = true;
++		dev_info(dsi_panel->dev, "AOD on (DCS TX FE 00, 39)\n");
++		return 0;
++	}
++
++	if (!dsi_panel->aod_exit_seq)
++		return -EOPNOTSUPP;
++
++	ret = panel_dsi_cmd_seq(dsi_panel, dsi_panel->aod_exit_seq);
++	if (ret < 0) {
++		dev_err(dsi_panel->dev, "failed to exit AOD: %d\n", ret);
++		return ret;
++	}
++	dsi_panel->dcs_aod = false;
++
++	ret = panel_dsi_dcs_set_brightness_locked(dsi_panel,
++					panel_dsi_normal_brightness(dsi_panel));
++	if (ret < 0) {
++		dsi_panel->dcs_aod = true;
++		return ret;
++	}
++	dev_info(dsi_panel->dev, "AOD off, brightness restored\n");
++
++	return 0;
++}
++
++static int panel_dsi_dcs_backlight_update_status(struct backlight_device *bl)
++{
++	struct panel_dsi *dsi_panel = bl_get_data(bl);
++	int brightness = backlight_get_brightness(bl);
++	int ret = 0;
++
++	if (!dsi_panel->dcs_backlight || !dsi_panel->dsi)
++		return -EINVAL;
++
++	if (brightness < 0)
++		brightness = 0;
++	if (brightness > (int)dsi_panel->dcs_max_brightness)
++		brightness = dsi_panel->dcs_max_brightness;
++
++	mutex_lock(&dsi_panel->dcs_lock);
++
++	/*
++	 * The backlight device is registered during probe, long before the
++	 * panel is prepared.  The backlight core may call update_status()
++	 * immediately at registration; never send DCS in that window.  The
++	 * cached value in bl->props.brightness is applied by the first
++	 * backlight_enable() after panel_dsi_enable() or by the panel power
++	 * up path itself.
++	 */
++	if (!dsi_panel->dcs_ready) {
++		dev_info(dsi_panel->dev,
++			 "brightness %d cached (link not ready)\n", brightness);
++		goto out;
++	}
++
++	/*
++	 * While HBM or AOD owns the panel output only the software value is
++	 * updated; the cached brightness is applied when the mode exits.
++	 */
++	if (dsi_panel->dcs_hbm || dsi_panel->dcs_aod) {
++		dev_info(dsi_panel->dev,
++			 "brightness %d cached (%s active)\n", brightness,
++			 dsi_panel->dcs_aod ? "AOD" : "HBM");
++		goto out;
++	}
++
++	ret = panel_dsi_dcs_set_brightness_locked(dsi_panel, (u16)brightness);
++
++out:
++	mutex_unlock(&dsi_panel->dcs_lock);
++
++	return ret;
++}
++
++static int panel_dsi_dcs_backlight_get_brightness(struct backlight_device *bl)
++{
++	/*
++	 * The RM692C9 does not answer DCS reads while the HS video stream is
++	 * running (0x51 read-back returns RX FIFO garbage), and dsi_dcs_rd()
++	 * may toggle dsi_en when it times out, which would blank the working
++	 * display.  Report the cached value instead: it is what has actually
++	 * been sent to the panel.
++	 */
++	return bl->props.brightness;
++}
++
++static const struct backlight_ops panel_dsi_dcs_backlight_ops = {
++	.update_status = panel_dsi_dcs_backlight_update_status,
++	.get_brightness = panel_dsi_dcs_backlight_get_brightness,
++};
++
++static ssize_t hbm_show(struct device *dev, struct device_attribute *attr,
++			char *buf)
++{
++	struct panel_dsi *dsi_panel = bl_get_data(to_backlight_device(dev));
++
++	return sysfs_emit(buf, "%d\n", dsi_panel->dcs_hbm ? 1 : 0);
++}
++
++static ssize_t hbm_store(struct device *dev, struct device_attribute *attr,
++			 const char *buf, size_t count)
++{
++	struct panel_dsi *dsi_panel = bl_get_data(to_backlight_device(dev));
++	bool on;
++	int ret;
++
++	if (kstrtobool(buf, &on))
++		return -EINVAL;
++
++	mutex_lock(&dsi_panel->dcs_lock);
++
++	if (!dsi_panel->dcs_ready) {
++		/*
++		 * Cache the request; the panel power up path applies it after
++		 * the init sequence, exactly like the cached brightness.
++		 */
++		dsi_panel->dcs_hbm = on;
++		dev_info(dsi_panel->dev, "HBM %d cached (link not ready)\n",
++			 on);
++		ret = 0;
++	} else {
++		ret = panel_dsi_hbm_set_locked(dsi_panel, on);
++	}
++
++	mutex_unlock(&dsi_panel->dcs_lock);
++
++	return ret < 0 ? ret : count;
++}
++
++static ssize_t aod_show(struct device *dev, struct device_attribute *attr,
++			char *buf)
++{
++	struct panel_dsi *dsi_panel = bl_get_data(to_backlight_device(dev));
++
++	return sysfs_emit(buf, "%d\n", dsi_panel->dcs_aod ? 1 : 0);
++}
++
++static ssize_t aod_store(struct device *dev, struct device_attribute *attr,
++			 const char *buf, size_t count)
++{
++	struct panel_dsi *dsi_panel = bl_get_data(to_backlight_device(dev));
++	bool on;
++	int ret;
++
++	if (kstrtobool(buf, &on))
++		return -EINVAL;
++
++	mutex_lock(&dsi_panel->dcs_lock);
++
++	if (!dsi_panel->dcs_ready) {
++		dsi_panel->dcs_aod = on;
++		if (on)
++			dsi_panel->dcs_hbm = false;
++		dev_info(dsi_panel->dev, "AOD %d cached (link not ready)\n",
++			 on);
++		ret = 0;
++	} else {
++		ret = panel_dsi_aod_set_locked(dsi_panel, on);
++	}
++
++	mutex_unlock(&dsi_panel->dcs_lock);
++
++	return ret < 0 ? ret : count;
++}
++
++static DEVICE_ATTR_RW(hbm);
++static DEVICE_ATTR_RW(aod);
++
++static struct attribute *panel_dsi_dcs_attrs[] = {
++	&dev_attr_hbm.attr,
++	&dev_attr_aod.attr,
++	NULL,
++};
++
++static const struct attribute_group panel_dsi_dcs_attr_group = {
++	.attrs = panel_dsi_dcs_attrs,
++};
++
++static int panel_dsi_register_dcs_backlight(struct panel_dsi *dsi_panel)
++{
++	struct backlight_properties props;
++	struct backlight_device *bl;
++	int ret;
++
++	memset(&props, 0, sizeof(props));
++	props.type = BACKLIGHT_RAW;
++	props.max_brightness = dsi_panel->dcs_max_brightness;
++	props.brightness = dsi_panel->dcs_max_brightness;
++	props.power = FB_BLANK_UNBLANK;
++
++	mutex_init(&dsi_panel->dcs_lock);
++
++	bl = devm_backlight_device_register(dsi_panel->dev, "rm692c9",
++					    dsi_panel->dev, dsi_panel,
++					    &panel_dsi_dcs_backlight_ops,
++					    &props);
++	if (IS_ERR(bl)) {
++		ret = PTR_ERR(bl);
++		dev_err(dsi_panel->dev,
++			"failed to register DCS backlight: %d\n", ret);
++		return ret;
++	}
++
++	dsi_panel->panel.backlight = bl;
++
++	ret = devm_device_add_group(&bl->dev, &panel_dsi_dcs_attr_group);
++	if (ret) {
++		dev_err(dsi_panel->dev,
++			"failed to add HBM/AOD attributes: %d\n", ret);
++		return ret;
++	}
++
++	dev_info(dsi_panel->dev,
++		 "registered DCS backlight, max_brightness=%u, hbm/aod attrs\n",
++		 props.max_brightness);
++
++	return 0;
++}
++
++/*
++ * The vendor init sequence wrote DCS 0x51 right before Sleep Out.  With the
++ * brightness owned by the Linux backlight there is no fixed command in the
++ * table any more, so the cached state (normal brightness, HBM or AOD) is
++ * applied here, after the init sequence has brought the panel out of sleep
++ * and before the video stream starts.  This is also the resume path.
++ */
++static void panel_dsi_apply_cached_state(struct panel_dsi *dsi_panel)
++{
++	int ret;
++
++	if (!dsi_panel->dcs_backlight || !dsi_panel->dsi ||
++	    !dsi_panel->panel.backlight)
++		return;
++
++	mutex_lock(&dsi_panel->dcs_lock);
++
++	if (dsi_panel->dcs_aod) {
++		ret = panel_dsi_cmd_seq(dsi_panel,
++					dsi_panel->aod_enter_seq);
++		dev_info(dsi_panel->dev, "AOD restored on panel power up: %d\n",
++			 ret);
++	} else if (dsi_panel->dcs_hbm) {
++		ret = panel_dsi_cmd_seq(dsi_panel,
++					dsi_panel->hbm_enter_seq);
++		dev_info(dsi_panel->dev, "HBM restored on panel power up: %d\n",
++			 ret);
++	} else {
++		panel_dsi_dcs_set_brightness_locked(dsi_panel,
++					panel_dsi_normal_brightness(dsi_panel));
++	}
++
++	mutex_unlock(&dsi_panel->dcs_lock);
++}
++
+ static int panel_dsi_prepare(struct drm_panel *panel)
+ {
+ 	struct panel_dsi *dsi_panel = to_panel_dsi(panel);
+@@ -485,6 +1045,7 @@
+ 	if (dsi_panel->desc->init_seq)
+ 		if (dsi_panel->dsi)
+ 			panel_dsi_cmd_seq(dsi_panel, dsi_panel->desc->init_seq);
++	panel_dsi_apply_cached_state(dsi_panel);
+ 	if (dsi_panel->desc->dsc)
+ 		sunxi_dsc_panel_enable(dsi_panel);
+ 
+@@ -494,7 +1055,19 @@
+ 
+ static int panel_dsi_enable(struct drm_panel *panel)
+ {
+-	if (panel->backlight)
++	struct panel_dsi *dsi_panel = to_panel_dsi(panel);
++
++	/*
++	 * drm_panel_enable() calls backlight_enable() immediately after this
++	 * callback.  For a DCS backlight it is enough to mark the link ready:
++	 * backlight_enable() then applies the cached brightness with DCS 0x51
++	 * after the video stream has started.
++	 */
++	if (dsi_panel->dcs_backlight) {
++		mutex_lock(&dsi_panel->dcs_lock);
++		dsi_panel->dcs_ready = true;
++		mutex_unlock(&dsi_panel->dcs_lock);
++	} else if (panel->backlight)
+ 		backlight_enable(panel->backlight);
+ 
+ 	return 0;
+@@ -826,6 +1399,15 @@
+ }
+ 
+ static const struct of_device_id dsi_of_match[] = {
++	/*
++	 * Visionox RM692C9 profile.  The node keeps the generic
++	 * "allwinner,virtual-panel" compatible as a fallback so the
++	 * Allwinner DSI host still sees the same virtual-panel device.
++	 */
++	{
++		.compatible = "visionox,rm692c9",
++		.data = &visionox_rm692c9_desc,
++	},
+ 	{
+ 		.compatible = "allwinner,virtual-panel",
+ 		.data = NULL,
+@@ -910,6 +1492,12 @@
+ 	dsi_panel->dev = dev;
+ 	dsi_panel->desc = &desc->desc;
+ 	dsi_panel->dsi = dsi;
++	dsi_panel->dcs_backlight = desc->dcs_backlight;
++	dsi_panel->dcs_max_brightness = desc->max_brightness ?
++					desc->max_brightness : 2047;
++	dsi_panel->hbm_enter_seq = desc->hbm_enter_seq;
++	dsi_panel->aod_enter_seq = desc->aod_enter_seq;
++	dsi_panel->aod_exit_seq = desc->aod_exit_seq;
+ 
+ 	dsi->mode_flags = desc->flags;
+ 	dsi->format = desc->format;
+@@ -928,14 +1516,21 @@
+ 	drm_panel_init(&dsi_panel->panel, dev, &panel_dsi_funcs,
+ 			DRM_MODE_CONNECTOR_DSI);
+ 
+-	/* Give the dev of panel-dsi to virtual-panel to obtain backlight,
+-	 * After obtaining it, restore the dev of virtual-panel.
+-	 */
+-	dsi_panel->panel.dev = dsi_panel->panel_dev;
+-	ret = drm_panel_of_backlight(&dsi_panel->panel);
+-	if (ret)
+-		return ret;
+-	dsi_panel->panel.dev = dev;
++	if (dsi_panel->dcs_backlight) {
++		ret = panel_dsi_register_dcs_backlight(dsi_panel);
++		if (ret)
++			return ret;
++	} else {
++		/* Give the dev of panel-dsi to virtual-panel to obtain
++		 * backlight, After obtaining it, restore the dev of
++		 * virtual-panel.
++		 */
++		dsi_panel->panel.dev = dsi_panel->panel_dev;
++		ret = drm_panel_of_backlight(&dsi_panel->panel);
++		if (ret)
++			return ret;
++		dsi_panel->panel.dev = dev;
++	}
+ 	dsi_panel->funcs->esd_reset = panel_dsi_esd_reset;
+ 
+ 	drm_panel_add(&dsi_panel->panel);
+--- a/bsp/drivers/drm/panel/panel-dsi.h
++++ b/bsp/drivers/drm/panel/panel-dsi.h
+@@ -68,6 +68,27 @@
+ 	unsigned long flags;
+ 	enum mipi_dsi_pixel_format format;
+ 	unsigned int lanes;
++
++	/*
++	 * Visionox RM692C9 (and similar AMOLED panels) do not have a PWM
++	 * backlight: luminance is controlled in-band with MIPI DCS 0x51.
++	 * When dcs_backlight is set the generic panel-dsi driver registers
++	 * a raw backlight device and updates the panel through DCS instead
++	 * of looking up a PWM backlight phandle.
++	 */
++	bool dcs_backlight;
++	unsigned int max_brightness;
++
++	/*
++	 * Optional mode sequences for panels with vendor High Brightness Mode
++	 * (HBM) and Always On Display (AOD).  All of them are plain DCS
++	 * command sequences sent over the same link as the brightness write.
++	 * AOD exit restores the cached normal brightness instead of a fixed
++	 * value, so only enter/exit sequences are described here.
++	 */
++	struct panel_cmd_seq *hbm_enter_seq;
++	struct panel_cmd_seq *aod_enter_seq;
++	struct panel_cmd_seq *aod_exit_seq;
+ };
+ 
+ struct panel_dsi {
+@@ -95,6 +116,25 @@
+ 
+ 	enum drm_panel_orientation orientation;
+ 
++	/* DCS (MIPI 0x51) backlight state. */
++	bool dcs_backlight;
++	bool dcs_ready;
++	unsigned int dcs_max_brightness;
++
++	/*
++	 * Vendor panel modes.  They are mutually exclusive with each other;
++	 * the normal brightness stays cached in bl->props.brightness while
++	 * either of them owns the panel output.
++	 */
++	bool dcs_hbm;
++	bool dcs_aod;
++	/* Vendor mode sequences taken from panel_desc_dsi at probe time. */
++	struct panel_cmd_seq *hbm_enter_seq;
++	struct panel_cmd_seq *aod_enter_seq;
++	struct panel_cmd_seq *aod_exit_seq;
++	/* Serializes every runtime DCS transfer and the state above. */
++	struct mutex dcs_lock;
++
+ 	struct panel_dsi_helper_funcs *funcs;
+ };
+ 
+--- a/bsp/drivers/drm/sunxi_drm_dsi.c
++++ b/bsp/drivers/drm/sunxi_drm_dsi.c
+@@ -122,6 +122,7 @@
+ 	struct disp_dsi_para dsi_para;
+ 	bool bound;
+ 	bool enable;
++	bool video_started;
+ 	bool sw_enable;
+ 	bool pending_enable_vblank;
+ 	struct device *dev;
+@@ -187,6 +188,14 @@
+ 	mod_timer(&esd_wdt->timer, jiffies + esd_wdt->timeout);
+ }
+ 
++/*
++ * Phase 1: the BSP ESD watchdog currently recovers by calling the global
++ * sunxi_drm_mode_config_reset(), which resets the shared DRM device and
++ * makes HDMI flicker.  Keep it disabled until DSI recovery is panel-local.
++ * TE is also not wired in the LG-wing overlay for this phase.
++ */
++static bool esd_watchdog_enabled;
++
+ static void __maybe_unused esd_watchdog_stop(struct esd_sw_wd *esd_wdt)
+ {
+ 	del_timer_sync(&esd_wdt->timer);
+@@ -315,6 +324,11 @@
+ {
+ 	int ret;
+ 
++	if (!esd_watchdog_enabled) {
++		DRM_INFO("ESD software watchdog disabled (phase 1)\n");
++		return 0;
++	}
++
+ 	DRM_INFO("Loading esd watchdog module...\n");
+ 
+ 	dsi->esd_wdt = devm_kzalloc(dsi->dev, sizeof(struct esd_sw_wd), GFP_KERNEL);
+@@ -346,6 +360,9 @@
+ {
+ 	struct esd_sw_wd *esd_wdt;
+ 
++	if (!dsi->esd_wdt)
++		return 0;
++
+ 	DRM_INFO("Unloading esd watchdog module...\n");
+ 	esd_wdt = dsi->esd_wdt;
+ 	disable_irq(dsi->te_irq);
+@@ -528,6 +545,9 @@
+ 	return ret;
+ }
+ 
++static void sunxi_dsi_pause_video(struct sunxi_drm_dsi *dsi);
++static void sunxi_dsi_resume_video(struct sunxi_drm_dsi *dsi);
++
+ void sunxi_dsi_panel_check(struct work_struct *work)
+ {
+ 	struct sunxi_drm_dsi *dsi = container_of(work, struct sunxi_drm_dsi, panel_work);
+@@ -543,9 +563,9 @@
+ 	};
+ 	if (!msg.rx_len)
+ 		return;
+-	dsi_read_mode_en(&dsi->dsi_lcd, 1);
++	sunxi_dsi_pause_video(dsi);
+ 	sunxi_drm_dsi_transfer(dsi, &msg);
+-	dsi_read_mode_en(&dsi->dsi_lcd, 0);
++	sunxi_dsi_resume_video(dsi);
+ }
+ 
+ static irqreturn_t sunxi_dsi_irq_event_proc(int irq, void *parg)
+@@ -647,6 +667,7 @@
+ 
+ 	sunxi_tcon_dsi_enable_output(dsi->sdrm.tcon_dev);
+ 	dsi_open_hs_mode(&dsi->dsi_lcd, dsi_para);
++	dsi->video_started = true;
+ 	if (dsi->slave)
+ 		dsi_open_hs_mode(&dsi->slave->dsi_lcd, dsi_para);
+ 
+@@ -655,6 +676,7 @@
+ 
+ static int sunxi_dsi_disable_output(struct sunxi_drm_dsi *dsi)
+ {
++	dsi->video_started = false;
+ 	dsi_close(&dsi->dsi_lcd);
+ 	if (dsi->slave)
+ 		dsi_close(&dsi->slave->dsi_lcd);
+@@ -901,7 +923,7 @@
+ 		dsi->pending_enable_vblank = false;
+ 	}
+ 	drm_panel_enable(dsi->sdrm.panel);
+-	if (dsi->te_gpio)
++	if (dsi->te_gpio && dsi->esd_wdt)
+ 		esd_watchdog_start(dsi->esd_wdt);
+ 	DRM_INFO("[DSI] %s finish\n", __FUNCTION__);
+ }
+@@ -936,7 +958,7 @@
+ 		sunxi_disp_notify_call_chain(SUNXI_PANEL_EVENT_BLANK,
+ 				dsi->dsi_para.mode_flags & MIPI_DSI_SYNC_INCELL);
+ #endif
+-	if (dsi->te_gpio)
++	if (dsi->te_gpio && dsi->esd_wdt)
+ 		esd_watchdog_stop(dsi->esd_wdt);
+ 	drm_panel_disable(dsi->sdrm.panel);
+ 
+@@ -1407,11 +1429,10 @@
+ 
+ 	for (i = 0; i < dsi->panel_reg.len; i++) {
+ 		/* printk("***** 0x%x ******\n", dsi->panel_reg.value[i]); */
+-		len += sysfs_emit(buf + len, "%x ", dsi->panel_reg.value[i]);
+-		if (len >= 256) {
+-			len = 256 - 1;
++		if (len >= 256 - 1)
+ 			break;
+-		}
++		len += scnprintf(buf + len, 256 - len, "%x ",
++				 dsi->panel_reg.value[i]);
+ 	}
+ 
+ 	return len;
+@@ -1875,13 +1896,101 @@
+ 	return msg->tx_len;
+ }
+ 
++/*
++ * Stop the HS video stream at the next safe point so an LP command can be
++ * sent.  dsi_read_mode_en(1) arms the instruction engine to jump from the
++ * video NOP instruction to HSCEXIT, but the engine only reaches that jump
++ * point on a later boundary.  If dsi_dcs_wr() is called before the engine
++ * has stopped, it finds inst_st == 1, force-clears it (aborting a frame in
++ * the middle of HS transmission) and restarts the engine as LPTX; the
++ * truncated transition makes the panel drop the packet, which is why
++ * runtime 0x51 writes and DCS reads had no effect while the display kept
++ * running from the already-configured video timing.
++ *
++ * Wait (bounded) for the engine to report idle before issuing the LP
++ * transfer.  A 60 Hz frame is 16.7 ms, so the timeout is one frame plus a
++ * margin; if the engine never reports idle the transfer still happens, it
++ * just falls back to the old force-abort behaviour.
++ */
++#define SUNXI_DSI_VIDEO_PAUSE_STEP_US		200
++#define SUNXI_DSI_VIDEO_PAUSE_TIMEOUT_US	25000
++/* LP short/long transmission of a DCS packet finishes within a few us. */
++#define SUNXI_DSI_LPTX_IDLE_STEP_US		50
++#define SUNXI_DSI_LPTX_IDLE_TIMEOUT_US		5000
++
++static void sunxi_dsi_pause_video(struct sunxi_drm_dsi *dsi)
++{
++	unsigned int waited = 0;
++
++	dsi_read_mode_en(&dsi->dsi_lcd, 1);
++
++	while (dsi_inst_busy(&dsi->dsi_lcd)) {
++		if (waited >= SUNXI_DSI_VIDEO_PAUSE_TIMEOUT_US)
++			break;
++		usleep_range(SUNXI_DSI_VIDEO_PAUSE_STEP_US,
++			     SUNXI_DSI_VIDEO_PAUSE_STEP_US * 2);
++		waited += SUNXI_DSI_VIDEO_PAUSE_STEP_US;
++	}
++
++	if (waited >= SUNXI_DSI_VIDEO_PAUSE_TIMEOUT_US)
++		DRM_DEV_DEBUG_DRIVER(dsi->dev,
++				     "video engine did not idle before LP transfer\n");
++}
++
++/*
++ * dsi_dcs_wr() only starts the LP program and returns; the packet is still
++ * being clocked out on the bus.  dsi_read_mode_en(0) restarts HS video by
++ * reprogramming dsi_inst_jump_sel and forcing inst_st, which would abort the
++ * LP transfer half way - the panel then sees a truncated packet and drops it.
++ * Wait for inst_st to clear (end of the LP program) before restarting video.
++ */
++static void sunxi_dsi_resume_video(struct sunxi_drm_dsi *dsi)
++{
++	unsigned int waited = 0;
++
++	while (dsi_inst_busy(&dsi->dsi_lcd)) {
++		if (waited >= SUNXI_DSI_LPTX_IDLE_TIMEOUT_US)
++			break;
++		usleep_range(SUNXI_DSI_LPTX_IDLE_STEP_US,
++			     SUNXI_DSI_LPTX_IDLE_STEP_US * 2);
++		waited += SUNXI_DSI_LPTX_IDLE_STEP_US;
++	}
++
++	if (waited >= SUNXI_DSI_LPTX_IDLE_TIMEOUT_US)
++		DRM_DEV_DEBUG_DRIVER(dsi->dev,
++				     "LP transfer did not complete before resume\n");
++
++	dsi_read_mode_en(&dsi->dsi_lcd, 0);
++}
++
+ /* panel mipi_dsi_generic_write() mipi_dsi_dcs_write_buffer() */
+ static ssize_t sunxi_drm_dsi_host_transfer(struct mipi_dsi_host *host,
+ 				const struct mipi_dsi_msg *msg)
+ {
+ 	struct sunxi_drm_dsi *dsi = host_to_sunxi_drm_dsi(host);
++	ssize_t ret;
+ 
+-	return sunxi_drm_dsi_transfer(dsi, msg);
++	/*
++	 * Starting an LP command (dsi_start(DSI_START_LPTX) in dsi_dcs_wr())
++	 * redirects the instruction engine away from the HS video loop, so any
++	 * DCS transfer issued while the video stream is running - the initial
++	 * 0x51 backlight write from drm_panel_enable() or a runtime
++	 * brightness change - would halt the stream and leave the panel black.
++	 *
++	 * Pause the engine around the transfer and restart HS video afterwards,
++	 * the same way sunxi_dsi_panel_check() brackets its periodic DCS reads.
++	 * Transfers issued from drm_panel_prepare() run before the stream is
++	 * started (video_started == false) and are left untouched.
++	 */
++	if (dsi->video_started)
++		sunxi_dsi_pause_video(dsi);
++
++	ret = sunxi_drm_dsi_transfer(dsi, msg);
++
++	if (dsi->video_started)
++		sunxi_dsi_resume_video(dsi);
++
++	return ret;
+ }
+ 
+ static const struct mipi_dsi_host_ops sunxi_drm_dsi_host_ops = {

@@ -1,0 +1,176 @@
+--- a/drivers/input/touchscreen/sw42000_touchscreen.c
++++ b/drivers/input/touchscreen/sw42000_touchscreen.c
+@@ -25,6 +25,16 @@
+ #define SW42000_DEBUG             0
+ #define SW42000_POLL_INTERVAL_MS  16
+ 
++/*
++ * The controller's INT line is latched active-low and the board's EINT path
++ * (sunxi PIO bank K) does not deliver the subsequent edges reliably, so the
++ * driver reads the status frame on a 16 ms timer by default.  Boot with
++ * sw42000_touchscreen.use_irq=1 to try the firmware INT line instead.
++ */
++static bool use_irq;
++module_param(use_irq, bool, 0444);
++MODULE_PARM_DESC(use_irq, "Use the firmware INT line instead of 16 ms polling");
++
+ #if SW42000_DEBUG
+ #define sw42000_dbg(dev, fmt, ...) dev_dbg(dev, fmt, ##__VA_ARGS__)
+ #else
+@@ -240,6 +250,58 @@
+ }
+ 
+ /*
++ * Drain a frame that is already pending, without reporting it.
++ *
++ * The controller latches INT low for as long as a status frame is unread,
++ * so a pending frame at probe/resume time must be consumed before the
++ * falling-edge IRQ is armed: INT is only *released* by reading the frame,
++ * which is what makes the next touch produce a new falling edge.
++ */
++static void sw42000_drain_pending(struct sw42000_data *ts)
++{
++	int ret;
++
++	mutex_lock(&ts->lock);
++	ret = sw42000_read_touch_data(ts);
++	mutex_unlock(&ts->lock);
++
++	if (ret)
++		dev_warn(&ts->client->dev,
++			 "failed to drain pending touch frame: %d\n", ret);
++}
++
++/*
++ * Polling reads the same frame ~60 times per second whether or not the panel
++ * is touched, so only push a new input frame when the contact state really
++ * changed.  This keeps an idle panel from generating a 60 Hz event stream.
++ */
++static bool sw42000_state_changed(struct sw42000_data *ts)
++{
++	unsigned int i;
++
++	if (!ts->have_reported || ts->reported_count != ts->touch_count)
++		return true;
++
++	for (i = 0; i < ts->touch_count; i++) {
++		const struct sw42000_touch_point *a = &ts->touch_points[i];
++		const struct sw42000_touch_point *b = &ts->reported_points[i];
++
++		if (a->id != b->id || a->active != b->active)
++			return true;
++		if (!a->active)
++			continue;
++		if (a->x != b->x || a->y != b->y ||
++		    a->pressure != b->pressure ||
++		    a->width_major != b->width_major ||
++		    a->width_minor != b->width_minor ||
++		    a->orientation != b->orientation)
++			return true;
++	}
++
++	return false;
++}
++
++/*
+  * Report contacts by their controller tracking key, not by packet order.
+  * INPUT_MT_DROP_UNUSED releases contacts that are absent from this frame.
+  */
+@@ -278,6 +340,11 @@
+ 	input_report_key(ts->input_dev, BTN_TOUCH, active_count > 0);
+ 	input_mt_sync_frame(ts->input_dev);
+ 	input_sync(ts->input_dev);
++
++	memcpy(ts->reported_points, ts->touch_points,
++	       sizeof(ts->reported_points));
++	ts->reported_count = ts->touch_count;
++	ts->have_reported = true;
+ }
+ 
+ static int sw42000_hw_reset(struct sw42000_data *ts)
+@@ -360,11 +427,11 @@
+ 	mutex_lock(&ts->lock);
+ 	if (ts->enabled) {
+ 		ret = sw42000_read_touch_data(ts);
+-		if (!ret)
+-			sw42000_report_touch_data(ts);
+-		else
++		if (ret)
+ 			dev_dbg_ratelimited(&ts->client->dev,
+ 					    "poll read failed: %d\n", ret);
++		else if (sw42000_state_changed(ts))
++			sw42000_report_touch_data(ts);
+ 	}
+ 	mutex_unlock(&ts->lock);
+ 
+@@ -451,22 +518,36 @@
+ 
+ 	ts->enabled = true;
+ 	ts->irq = client->irq;
+-	if (ts->irq > 0) {
++	if (ts->irq > 0 && use_irq) {
++		/*
++		 * INT is active-low and latched: the controller pulls it low
++		 * when a status frame is ready and releases it only when that
++		 * frame is read.  The chip asserts INT right after the init
++		 * sequence, i.e. before (or while) this IRQ is registered, so
++		 * a falling-edge request by itself loses that first assertion
++		 * and the line then stays low forever.  Drain the pending
++		 * frame immediately after arming the IRQ: INT goes back high
++		 * and every later touch generates a fresh falling edge that
++		 * the threaded handler consumes.
++		 */
+ 		ret = devm_request_threaded_irq(&client->dev, ts->irq, NULL,
+-					       sw42000_irq_thread,
+-						       IRQF_ONESHOT | IRQF_TRIGGER_FALLING,
+-						       SW42000_DRIVER_NAME, ts);
++						sw42000_irq_thread,
++						IRQF_ONESHOT | IRQF_TRIGGER_FALLING,
++						SW42000_DRIVER_NAME, ts);
+ 		if (ret)
+ 			return dev_err_probe(&client->dev, ret,
+ 					     "failed to request touchscreen IRQ\n");
+ 		ts->irq_requested = true;
++		sw42000_drain_pending(ts);
+ 	} else {
+ 		ts->polling_mode = true;
+ 		schedule_delayed_work(&ts->polling_work,
+ 				      msecs_to_jiffies(SW42000_POLL_INTERVAL_MS));
+-		dev_warn(&client->dev,
+-			 "no firmware IRQ supplied; using %u ms polling\n",
+-			 SW42000_POLL_INTERVAL_MS);
++		dev_info(&client->dev,
++			 "reading status frames every %u ms (%s)\n",
++			 SW42000_POLL_INTERVAL_MS,
++			 ts->irq > 0 ? "INT line unused, use_irq=0"
++				     : "no firmware IRQ supplied");
+ 	}
+ 
+ 	dev_info(&client->dev, "SW42000 touchscreen ready (%u slots, %ux%u)\n",
+@@ -520,9 +601,11 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (ts->irq_requested)
++	if (ts->irq_requested) {
+ 		enable_irq(ts->irq);
+-	else if (ts->polling_mode)
++		/* Re-init leaves INT latched low; release it for edge IRQs. */
++		sw42000_drain_pending(ts);
++	} else if (ts->polling_mode)
+ 		schedule_delayed_work(&ts->polling_work,
+ 				      msecs_to_jiffies(SW42000_POLL_INTERVAL_MS));
+ 
+--- a/drivers/input/touchscreen/sw42000_touchscreen.h
++++ b/drivers/input/touchscreen/sw42000_touchscreen.h
+@@ -49,6 +49,10 @@
+ 	bool polling_mode;
+ 	struct sw42000_touch_point touch_points[SW42000_MAX_TOUCH_POINTS];
+ 	unsigned int touch_count;
++	/* Last state pushed into the input core (suppresses redundant polls). */
++	struct sw42000_touch_point reported_points[SW42000_MAX_TOUCH_POINTS];
++	unsigned int reported_count;
++	bool have_reported;
+ };
+ 
+ #endif /* _SW42000_TOUCHSCREEN_H_ */

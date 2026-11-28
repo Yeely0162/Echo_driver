@@ -1,0 +1,34 @@
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "allwinner,t736", "arm,sun60iw2p1";
+
+	/*
+	 * Echo Nano UPS board MPU6500.
+	 *
+	 * The sensor is wired to TWI0 (PB2/PB3; schematic labels
+	 * TWI0_200_SCL / TWI0_200_SDA) at 7-bit address 0x68.
+	 * Stock Orange Pi images leave &twi0 disabled, so enable it and
+	 * declare the sensor here.
+	 *
+	 * The shipped userspace driver accesses the sensor through
+	 * /dev/i2c-0 and does not depend on this node.  Declaring it keeps
+	 * the wiring in the device tree and lets a kernel IIO driver bind
+	 * on images that provide one.
+	 */
+	fragment@0 {
+		target = <&twi0>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			mpu6500@68 {
+				compatible = "invensense,mpu6500";
+				reg = <0x68>;
+				status = "okay";
+			};
+		};
+	};
+};

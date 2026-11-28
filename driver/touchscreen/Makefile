@@ -11,22 +11,35 @@ PWD := $(shell pwd)
 # Module name
 obj-m += sw42000_touchscreen.o
 
+# Overlay (uses #include <dt-bindings/...>, so preprocess with cpp first)
+DTS := sun60i-a733-lg-touch.dts
+DTBO := sun60i-a733-lg-touch.dtbo
+KERNEL_INCLUDE ?= $(KERNEL_DIR)/include
+
 # Compilation flags
 ccflags-y += -DDEBUG
 ccflags-y += -Wno-unused-function
 ccflags-y += -Wno-unused-variable
 
 # Default target
-all:
+all: modules $(DTBO)
+
+modules:
 	@echo "Building SW42000 touchscreen driver for kernel $(KERNEL_VERSION)"
 	$(MAKE) -C $(KERNEL_DIR) M=$(PWD) modules
-	dtc -@ -I dts -O dtb -o sun60i-a733-lg-touch.dtbo sun60i-a733-lg-touch.dts
+
+$(DTBO): $(DTS)
+	cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
+		-I $(KERNEL_INCLUDE) -I $(PWD) $< -o $(DTS).pre
+	dtc -@ -I dts -O dtb -o $@ $(DTS).pre
+	rm -f $(DTS).pre
 
 # Clean target
 clean:
 	@echo "Cleaning SW42000 touchscreen driver"
-	$(MAKE) -C $(KERNEL_DIR) M=$(PWD) clean
+	-$(MAKE) -C $(KERNEL_DIR) M=$(PWD) clean
 	rm -f *.ko *.o *.mod.c *.mod.o *.symvers *.order .*.cmd
+	rm -f $(DTS).pre $(DTBO)
 	rm -rf .tmp_versions
 
 # Install target
@@ -68,4 +81,4 @@ help:
 	@echo "  info      - Show module information"
 	@echo "  help      - Show this help message"
 
-.PHONY: all clean install uninstall load unload info help
+.PHONY: all modules clean install uninstall load unload info help

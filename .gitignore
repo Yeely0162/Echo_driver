@@ -1,0 +1,35 @@
+# Kernel / module build products
+*.ko
+*.a
+*.o
+*.o.*
+driver/imu/imu_test
+driver/disp_panel/*.dtbo
+driver/touchscreen/*.dtbo
+driver/UPS/*.dtbo
+driver/imu/*.dtbo
+*.mod
+*.mod.c
+*.cmd
+Module.symvers
+modules.order
+System.map
+vmlinux
+Image
+uImage
+uInitrd
+
+# Patch / merge leftovers and local backups
+*.orig
+*.rej
+*.bak
+*.bak-*
+*.before
+*.current
+*~
+
+# Local build workspace
+rm692c9_ovl/
+
+# Runtime logs
+*.log

@@ -1,12 +1,12 @@
-# Build/download workspace
-kernel/
-u-boot/
-output/
-external/cache/
-toolchain/
-toolchains/
-.work/
-.cache/
+# Build/download workspace (top-level only, so userpatches/kernel/ is kept)
+/kernel/
+/u-boot/
+/output/
+/external/cache/
+/toolchain/
+/toolchains/
+/.work/
+/.cache/
 
 # Generated images
 *.img

@@ -13,10 +13,10 @@ index d7f7283ae..cc0c540db 100644
  	sun60i-a733-i2c3.dtbo \
 diff --git a/arch/arm64/boot/dts/allwinner/overlay/sun60i-a733-ups-bq25895.dts b/arch/arm64/boot/dts/allwinner/overlay/sun60i-a733-ups-bq25895.dts
 new file mode 100644
-index 000000000..dc0f2a9dd
+index 000000000..d1b5d385e
 --- /dev/null
 +++ b/arch/arm64/boot/dts/allwinner/overlay/sun60i-a733-ups-bq25895.dts
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,34 @@
 +/dts-v1/;
 +/plugin/;
 +
@@ -31,6 +31,7 @@ index 000000000..dc0f2a9dd
 +
 +			bq25895: charger@6a {
 +				compatible = "ti,bq25895";
++				bq25890_irq-gpios = <&pio 4 12 1>;
 +				reg = <0x6a>;
 +				status = "okay";
 +
@@ -55,32 +56,6 @@ new file mode 100644
 index 000000000..8ca5a8ea4
 --- /dev/null
 +++ b/arch/arm64/boot/dts/allwinner/overlay/sun60i-a733-ups-bq27220.dts
-@@ -0,0 +1,20 @@
-+/dts-v1/;
-+/plugin/;
-+
-+/ {
-+	fragment@0 {
-+		target = <&twi0>;
-+
-+		__overlay__ {
-+			#address-cells = <1>;
-+			#size-cells = <0>;
-+			status = "okay";
-+
-+			bq27220: fuel-gauge@55 {
-+				compatible = "ti,bq27220";
-+				reg = <0x55>;
-+				status = "okay";
-+			};
-+		};
-+	};
-+};
-diff --git a/arch/arm64/boot/dts/allwinner/sun60i-a733-ups-bq27220.dts b/arch/arm64/boot/dts/allwinner/sun60i-a733-ups-bq27220.dts
-new file mode 100644
-index 000000000..8ca5a8ea4
---- /dev/null
-+++ b/arch/arm64/boot/dts/allwinner/sun60i-a733-ups-bq27220.dts
 @@ -0,0 +1,20 @@
 +/dts-v1/;
 +/plugin/;
@@ -2153,38 +2128,6 @@ index 000000000..c7e4ee2c2
 +MODULE_AUTHOR("Yeely / OpenAI");
 +MODULE_DESCRIPTION("TI BQ27220 native fuel gauge driver");
 +MODULE_LICENSE("GPL");
-diff --git a/drivers/power/supply/bq27xxx_battery.c b/drivers/power/supply/bq27xxx_battery.c
-index e51fa2c69..3b511dc43 100644
---- a/drivers/power/supply/bq27xxx_battery.c
-+++ b/drivers/power/supply/bq27xxx_battery.c
-@@ -1031,6 +1031,7 @@ static struct {
- 	[BQ27530]   = BQ27XXX_DATA(bq27530,   0         , BQ27XXX_O_UTOT),
- 	[BQ27531]   = BQ27XXX_DATA(bq27531,   0         , BQ27XXX_O_UTOT),
- 	[BQ27541]   = BQ27XXX_DATA(bq27541,   0         , BQ27XXX_O_OTDC),
-+	[BQ27220]   = BQ27XXX_DATA(bq27541,   0         , BQ27XXX_O_OTDC),
- 	[BQ27542]   = BQ27XXX_DATA(bq27542,   0         , BQ27XXX_O_OTDC),
- 	[BQ27546]   = BQ27XXX_DATA(bq27546,   0         , BQ27XXX_O_OTDC),
- 	[BQ27742]   = BQ27XXX_DATA(bq27742,   0         , BQ27XXX_O_OTDC),
-diff --git a/drivers/power/supply/bq27xxx_battery_i2c.c b/drivers/power/supply/bq27xxx_battery_i2c.c
-index 8877fa333..e7cc757a2 100644
---- a/drivers/power/supply/bq27xxx_battery_i2c.c
-+++ b/drivers/power/supply/bq27xxx_battery_i2c.c
-@@ -248,6 +248,7 @@ static const struct i2c_device_id bq27xxx_i2c_id_table[] = {
- 	{ "bq27530", BQ27530 },
- 	{ "bq27531", BQ27531 },
- 	{ "bq27541", BQ27541 },
-+	{ "bq27220", BQ27220 },
- 	{ "bq27542", BQ27542 },
- 	{ "bq27546", BQ27546 },
- 	{ "bq27742", BQ27742 },
-@@ -285,6 +286,7 @@ static const struct of_device_id bq27xxx_battery_i2c_of_match_table[] = {
- 	{ .compatible = "ti,bq27530" },
- 	{ .compatible = "ti,bq27531" },
- 	{ .compatible = "ti,bq27541" },
-+	{ .compatible = "ti,bq27220" },
- 	{ .compatible = "ti,bq27542" },
- 	{ .compatible = "ti,bq27546" },
- 	{ .compatible = "ti,bq27742" },
 diff --git a/include/linux/power/bq27220.h b/include/linux/power/bq27220.h
 new file mode 100644
 index 000000000..4c969fb92
@@ -2385,15 +2328,3 @@ index 000000000..4c969fb92
 +};
 +
 +#endif
-diff --git a/include/linux/power/bq27xxx_battery.h b/include/linux/power/bq27xxx_battery.h
-index 7c8d65414..8670bcec5 100644
---- a/include/linux/power/bq27xxx_battery.h
-+++ b/include/linux/power/bq27xxx_battery.h
-@@ -36,6 +36,7 @@ enum bq27xxx_chip {
- 	BQ28Z610,
- 	BQ34Z100,
- 	BQ78Z100,
-+	BQ27220, /* bq27220 */
- };
- 
- struct bq27xxx_device_info;

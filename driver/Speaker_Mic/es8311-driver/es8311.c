@@ -18,8 +18,8 @@
  *   - 完整电源管理（bias level + suspend/resume，pop 抑制）
  *   - 芯片 ID 校验与寄存器级调试支持
  *
- * 注：ALC/NG/HPF/DRC 的位域位置依据同族 ES8316 布局推断，
- *     标注 [inferred]，实测后可按完整 datasheet 微调。
+ * 注：未公开 ALC/NG/HPF/DRC 控件；原草案相关寄存器位域未经 ES8311
+ *     数据手册核实，避免向 ALSA 暴露未经验证的控制项。
  */
 #include <linux/module.h>
 #include <linux/i2c.h>
@@ -70,18 +70,10 @@ static const struct snd_kcontrol_new es8311_snd_controls[] = {
 		       0, 0xFF, 0, adc_vol_tlv),
 	SOC_ENUM("ADC PGA Gain", adc_pga_gain_enum),
 
-	/* ALC：位域依据 ES8316 同族布局推断 [inferred] */
-	SOC_SINGLE("ALC Capture Switch", ES8311_ADC_REG18, 6, 1, 0),
-	SOC_SINGLE("ALC Capture Max Gain", ES8311_ADC_REG19, 0, 0x0F, 0),
-	SOC_SINGLE("Noise Gate Switch", ES8311_ADC_REG18, 7, 1, 0),
-
-	/* ADC HPF [inferred] */
-	SOC_SINGLE("Capture HPF Switch", ES8311_ADC_REG1B, 7, 1, 0),
-
-	/* DAC DRC [inferred] */
-	SOC_SINGLE("DAC DRC Switch", ES8311_DAC_REG34, 7, 1, 0),
-	SOC_SINGLE("DAC DRC Max Level", ES8311_DAC_REG35, 0, 0x0F, 0),
-	SOC_SINGLE("DAC DRC Min Level", ES8311_DAC_REG35, 4, 0x0F, 0),
+	/* ALC/Noise Gate/HPF/DRC controls are intentionally omitted: the
+	 * original draft mapped these bitfields by inference from ES8316.
+	 * Do not expose unverified register fields as user controls.
+	 */
 };
 
 /* ---------- DAPM ---------- */

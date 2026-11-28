@@ -1,0 +1,84 @@
+--- a/arch/arm64/boot/dts/allwinner/overlay/sun60i-a733-lg-wing.dts
++++ b/arch/arm64/boot/dts/allwinner/overlay/sun60i-a733-lg-wing.dts
+@@ -7,9 +7,13 @@
+ 	/*
+ 	 * OrangePi A733/T736 BSP route:
+ 	 *
+-	 * Keep the board's existing Allwinner DSI graph:
+-	 *   &dsi1 -> &panel (allwinner,virtual-panel) -> &dsi_panel
+-	 * Update those existing nodes only; do not add a second DRM panel.
++	 *   dlcd1 -> dsi1 -> visionox,rm692c9 (virtual-panel) -> allwinner,panel-dsi
++	 *
++	 * The virtual-panel node keeps "allwinner,virtual-panel" as its
++	 * fallback compatible, so the Allwinner DSI host and the verified
++	 * virtual-panel chain are unchanged.  The Visionox match data selects
++	 * the RM692C9 profile and the DCS 0x51 backlight.  TE is intentionally
++	 * not wired in phase 1 (the ESD software watchdog is disabled).
+ 	 */
+ 	fragment@0 {
+ 		target = <&dsi1combophy>;
+@@ -22,7 +26,6 @@
+ 		target = <&dsi1>;
+ 		__overlay__ {
+ 			status = "okay";
+-			te-gpios = <&pio 4 13 0>; // PE13 TE GPIO_ACTIVE_HIGH
+ 		};
+ 	};
+ 
+@@ -35,7 +38,7 @@
+ 	fragment@3 {
+ 		target = <&panel>;
+ 		__overlay__ {
+-			compatible = "allwinner,virtual-panel";
++			compatible = "visionox,rm692c9", "allwinner,virtual-panel";
+ 			status = "okay";
+ 		};
+ 	};
+@@ -50,11 +53,16 @@
+ 			power1-supply = <&reg_bldo2>;
+ 			enable0-gpios = <&pio 9 22 0>;// PJ 22 Enable GPIO_ACTIVE_HIGH
+ 			reset-gpios = <&pio 9 23 0>;// PJ 23 Reset GPIO_ACTIVE_HIGH
+-			backlight = <&backlight0>;
+ 
+ 			reset-num = <1>;
+ 			reset-delay-ms = <20>;
+ 
++			/*
++			 * Kept for the generic virtual-panel fallback.  The
++			 * Visionox match data uses the same values from the
++			 * in-kernel RM692C9 profile.  Brightness is no longer
++			 * hard-coded here: the DCS backlight owns 0x51.
++			 */
+ 			dsi,flags = <0x1>;
+ 			dsi,lanes = <4>;
+ 			dsi,format = <0>;
+@@ -66,9 +74,8 @@
+ 				39 10 02 FE 00
+ 				39 10 02 C2 08
+ 				39 10 02 35 00
+-				39 10 03 51 07 FF
+-				39 78 02 11 00
+-				39 50 02 29 00
++				05 78 01 11
++				05 0A 01 29
+ 			];
+ 
+ 			panel-exit-sequence = [
+@@ -96,14 +103,14 @@
+ 	fragment@5 {
+ 		target = <&backlight0>;
+ 		__overlay__ {
+-			status = "okay";
++			status = "disabled";
+ 		};
+ 	};
+ 
+ 	fragment@6 {
+-		target = <&pwm1_9>;
++		target = <&pwm1_7>;
+ 		__overlay__ {
+-			status = "okay";
++			status = "disabled";
+ 		};
+ 	};
+ };
